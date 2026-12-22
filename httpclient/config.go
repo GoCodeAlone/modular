@@ -120,13 +120,16 @@ type VerboseOptions struct {
 	MaxBodyLogSize int `yaml:"max_body_log_size" json:"max_body_log_size" env:"MAX_BODY_LOG_SIZE"`
 
 	// LogToFile enables logging to files instead of just the application logger.
-	// When enabled, HTTP logs are written to separate files for easier analysis.
+	// When enabled, files contain bounded diagnostic metadata only.
+	// URL paths, query parameters, arbitrary header values and bodies are
+	// omitted even when LogHeaders or LogBody is enabled. Existing log files
+	// created by older versions should be separately restricted/removed.
 	// Requires LogFilePath to be set.
 	// Default: false
 	LogToFile bool `yaml:"log_to_file" json:"log_to_file" env:"LOG_TO_FILE"`
 
 	// LogFilePath is the directory where log files will be written.
-	// Log files are organized by date and include request/response details.
+	// Log files are grouped by request, response and transaction.
 	// The directory must be writable by the application.
 	// Default: "" (current directory)
 	LogFilePath string `yaml:"log_file_path" json:"log_file_path" env:"LOG_FILE_PATH"`

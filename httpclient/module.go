@@ -278,10 +278,7 @@ func (m *HTTPClientModule) Init(app modular.Application) error {
 			// Create the file logger
 			fileLogger, err := NewFileLogger(logFilePath, m.logger)
 			if err != nil {
-				m.logger.Error("Failed to create file logger",
-					"path", logFilePath,
-					"error", err,
-				)
+				m.logger.Error("Failed to create file logger; raw logging disabled")
 			} else {
 				m.fileLogger = fileLogger
 				m.logger.Info("HTTP client file logging enabled",
@@ -297,7 +294,7 @@ func (m *HTTPClientModule) Init(app modular.Application) error {
 			LogHeaders:     m.config.VerboseOptions.LogHeaders,
 			LogBody:        m.config.VerboseOptions.LogBody,
 			MaxBodyLogSize: m.config.VerboseOptions.MaxBodyLogSize,
-			LogToFile:      m.config.VerboseOptions.LogToFile && m.fileLogger != nil,
+			LogToFile:      m.config.VerboseOptions.LogToFile,
 		}
 	}
 
@@ -602,6 +599,37 @@ func (t *loggingTransport) RoundTrip(req *http.Request) (*http.Response, error) 
 	requestID := fmt.Sprintf("%p", req)
 	startTime := time.Now()
 
+	// File mode is fail-closed even if file initialization failed.
+	if t.LogToFile {
+		t.Logger.Info("Outgoing request (file diagnostics)", "id", requestID)
+		var requestDump []byte
+		if t.FileLogger != nil && (t.LogHeaders || t.LogBody) {
+			requestDump, _ = httputil.DumpRequestOut(req, false)
+			if err := t.FileLogger.LogRequest(requestID, requestDump); err != nil {
+				t.Logger.Error("Failed to write request diagnostics", "id", requestID)
+			}
+		}
+		resp, err := t.Transport.RoundTrip(req)
+		duration := time.Since(startTime)
+		if err != nil {
+			t.Logger.Error("Request failed", "id", requestID, "duration_ms", duration.Milliseconds())
+			return resp, fmt.Errorf("http request failed: %w", err)
+		}
+		if resp != nil {
+			t.Logger.Info("Received response (file diagnostics)", "id", requestID, "status", resp.StatusCode, "duration_ms", duration.Milliseconds())
+			if t.FileLogger != nil && (t.LogHeaders || t.LogBody) {
+				responseDump, _ := httputil.DumpResponse(resp, false)
+				if err := t.FileLogger.LogResponse(requestID, responseDump); err != nil {
+					t.Logger.Error("Failed to write response diagnostics", "id", requestID)
+				}
+				if err := t.FileLogger.LogTransactionToFile(requestID, requestDump, responseDump, duration, ""); err != nil {
+					t.Logger.Error("Failed to write transaction diagnostics", "id", requestID)
+				}
+			}
+		}
+		return resp, nil
+	}
+
 	// Log the request
 	t.logRequest(requestID, req)
 
@@ -626,11 +654,6 @@ func (t *loggingTransport) RoundTrip(req *http.Request) (*http.Response, error) 
 	// Log the response (timing will be included in response log)
 	t.logResponse(requestID, req.URL.String(), resp, duration)
 
-	// Handle file logging if enabled
-	if t.LogToFile && t.FileLogger != nil {
-		t.handleFileLogging(requestID, req, resp, duration)
-	}
-
 	return resp, nil
 }
 
@@ -638,10 +661,13 @@ func (t *loggingTransport) RoundTrip(req *http.Request) (*http.Response, error) 
 func (t *loggingTransport) logRequest(id string, req *http.Request) {
 	// Basic request information that's always useful
 	basicInfo := fmt.Sprintf("%s %s", req.Method, req.URL.String())
+	if t.LogToFile && t.FileLogger != nil {
+		basicInfo = "HTTP request (URL omitted)"
+	}
 
 	// If detailed logging is enabled, try to get more information
 	if t.LogHeaders || t.LogBody {
-		dumpBody := t.LogBody
+		dumpBody := t.LogBody && (!t.LogToFile || t.FileLogger == nil)
 		reqDump, err := httputil.DumpRequestOut(req, dumpBody)
 		if err != nil {
 			// If dump fails, log basic info with error
@@ -705,6 +731,9 @@ func (t *loggingTransport) logRequest(id string, req *http.Request) {
 
 // logResponse logs detailed information about the response.
 func (t *loggingTransport) logResponse(id, url string, resp *http.Response, duration time.Duration) {
+	if t.LogToFile && t.FileLogger != nil {
+		url = "[URL omitted]"
+	}
 	// Sanitize URL for logging to prevent log injection via control characters.
 	safeURL := strings.ReplaceAll(strings.ReplaceAll(url, "\n", ""), "\r", "")
 
@@ -727,7 +756,7 @@ func (t *loggingTransport) logResponse(id, url string, resp *http.Response, dura
 		var err error
 		var bodyBytes []byte
 
-		if t.LogBody && resp.Body != nil {
+		if t.LogBody && resp.Body != nil && (!t.LogToFile || t.FileLogger == nil) {
 			// Skip body logging for compressed or binary responses — raw bytes
 			// produce garbled output that floods structured log systems.
 			if reason := shouldOmitResponseBody(resp); reason != "" {
@@ -764,7 +793,7 @@ func (t *loggingTransport) logResponse(id, url string, resp *http.Response, dura
 		} else {
 			// If we don't need to log the body or there is no body,
 			// we can use httputil.DumpResponse
-			dumpBody := t.LogBody
+			dumpBody := t.LogBody && (!t.LogToFile || t.FileLogger == nil)
 			respDump, err = httputil.DumpResponse(resp, dumpBody)
 		}
 
@@ -1049,82 +1078,6 @@ func (t *loggingTransport) isImportantHeaderLine(line string) bool {
 	}
 	headerName := line[:colonIndex]
 	return t.isImportantHeader(headerName)
-}
-
-// handleFileLogging handles file-based logging for transactions.
-func (t *loggingTransport) handleFileLogging(requestID string, req *http.Request, resp *http.Response, duration time.Duration) {
-	if !t.LogHeaders && !t.LogBody {
-		return // No detailed logging requested
-	}
-
-	// Get request dump
-	dumpBody := t.LogBody
-	reqDump, err := httputil.DumpRequestOut(req, dumpBody)
-	if err != nil {
-		t.Logger.Error("Failed to dump request for transaction logging",
-			"id", requestID,
-			"error", err,
-		)
-		return
-	}
-
-	// Get response dump
-	var respDump []byte
-	if t.LogBody && resp.Body != nil {
-		// Skip body logging for compressed or binary responses.
-		if reason := shouldOmitResponseBody(resp); reason != "" {
-			var dumpErr error
-			respDump, dumpErr = httputil.DumpResponse(resp, false)
-			if dumpErr != nil {
-				t.Logger.Error("Failed to dump response for transaction logging",
-					"id", requestID,
-					"error", dumpErr,
-				)
-				return
-			}
-			respDump = append(respDump, []byte(fmt.Sprintf("\r\n[body omitted: %s]", reason))...)
-		} else {
-			// We need to read the body for logging and then restore it
-			bodyBytes, readErr := io.ReadAll(resp.Body)
-			if readErr != nil {
-				t.Logger.Error("Failed to read response body for transaction logging",
-					"id", requestID,
-					"error", readErr,
-				)
-				return
-			}
-
-			// Restore the body for the caller
-			resp.Body = io.NopCloser(bytes.NewBuffer(bodyBytes))
-
-			// Create the response dump manually
-			respDump = append([]byte(fmt.Sprintf("HTTP %s\r\n", resp.Status)), []byte{}...)
-			for k, v := range resp.Header {
-				respDump = append(respDump, []byte(fmt.Sprintf("%s: %s\r\n", k, v[0]))...)
-			}
-			respDump = append(respDump, []byte("\r\n")...)
-			respDump = append(respDump, bodyBytes...)
-		}
-	} else {
-		// If we don't need the body or there is no body
-		var dumpErr error
-		respDump, dumpErr = httputil.DumpResponse(resp, false)
-		if dumpErr != nil {
-			t.Logger.Error("Failed to dump response for transaction logging",
-				"id", requestID,
-				"error", dumpErr,
-			)
-			return
-		}
-	}
-
-	// Write transaction log
-	if err := t.FileLogger.LogTransactionToFile(requestID, reqDump, respDump, duration, req.URL.String()); err != nil {
-		t.Logger.Error("Failed to write transaction to log file",
-			"id", requestID,
-			"error", err,
-		)
-	}
 }
 
 // GetRegisteredEventTypes implements the ObservableModule interface.
