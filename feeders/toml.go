@@ -61,7 +61,7 @@ func (t *TomlFeeder) SetFieldTracker(tracker FieldTracker) {
 // Feed reads the TOML file and populates the provided structure
 func (t *TomlFeeder) Feed(structure interface{}) error {
 	if t.verboseDebug && t.logger != nil {
-		t.logger.Debug("TomlFeeder: Starting feed process", "filePath", t.Path, "structureType", reflect.TypeOf(structure))
+		t.logger.Debug("TomlFeeder: Starting feed process", "filePathPresent", t.Path != "", "structureType", reflect.TypeOf(structure))
 	}
 
 	// Always use custom parsing logic for consistency
@@ -69,9 +69,9 @@ func (t *TomlFeeder) Feed(structure interface{}) error {
 
 	if t.verboseDebug && t.logger != nil {
 		if err != nil {
-			t.logger.Debug("TomlFeeder: Feed completed with error", "filePath", t.Path, "error", err)
+			t.logger.Debug("TomlFeeder: Feed completed with error", "filePathPresent", t.Path != "", "errorType", fmt.Sprintf("%T", err))
 		} else {
-			t.logger.Debug("TomlFeeder: Feed completed successfully", "filePath", t.Path)
+			t.logger.Debug("TomlFeeder: Feed completed successfully", "filePathPresent", t.Path != "")
 		}
 	}
 	if err != nil {
@@ -83,16 +83,16 @@ func (t *TomlFeeder) Feed(structure interface{}) error {
 // FeedKey reads a TOML file and extracts a specific key
 func (t *TomlFeeder) FeedKey(key string, target interface{}) error {
 	if t.verboseDebug && t.logger != nil {
-		t.logger.Debug("TomlFeeder: Starting FeedKey process", "filePath", t.Path, "key", key, "targetType", reflect.TypeOf(target))
+		t.logger.Debug("TomlFeeder: Starting FeedKey process", "filePathPresent", t.Path != "", "keyPresent", key != "", "targetType", reflect.TypeOf(target))
 	}
 
 	err := feedKey(t, key, target, toml.Marshal, toml.Unmarshal, "TOML file")
 
 	if t.verboseDebug && t.logger != nil {
 		if err != nil {
-			t.logger.Debug("TomlFeeder: FeedKey completed with error", "filePath", t.Path, "key", key, "error", err)
+			t.logger.Debug("TomlFeeder: FeedKey completed with error", "filePathPresent", t.Path != "", "keyPresent", key != "", "errorType", fmt.Sprintf("%T", err))
 		} else {
-			t.logger.Debug("TomlFeeder: FeedKey completed successfully", "filePath", t.Path, "key", key)
+			t.logger.Debug("TomlFeeder: FeedKey completed successfully", "filePathPresent", t.Path != "", "keyPresent", key != "")
 		}
 	}
 	return err
@@ -166,6 +166,9 @@ func (t *TomlFeeder) processStructFields(rv reflect.Value, tomlData map[string]i
 
 		// Check if this key exists in the TOML data
 		if value, exists := tomlData[tomlKey]; exists {
+			if t.verboseDebug && t.logger != nil {
+				t.logger.Debug("TOMLFeeder: Setting field", "fieldName", fieldType.Name, "fieldType", fieldType.Type)
+			}
 			if err := t.processField(field, fieldType, value, fieldPath); err != nil {
 				return err
 			}
@@ -520,7 +523,7 @@ func (t *TomlFeeder) setMapFromTOML(field reflect.Value, tomlData map[string]int
 				newMap.SetMapIndex(keyValue, structValue)
 			} else {
 				if t.verboseDebug && t.logger != nil {
-					t.logger.Debug("TomlFeeder: Map entry is not a map", "key", key, "valueType", reflect.TypeOf(value))
+					t.logger.Debug("TomlFeeder: Map entry is not a map", "keyPresent", key != "", "valueType", reflect.TypeOf(value))
 				}
 			}
 		}
@@ -534,7 +537,7 @@ func (t *TomlFeeder) setMapFromTOML(field reflect.Value, tomlData map[string]int
 					keyValue := reflect.ValueOf(key)
 					newMap.SetMapIndex(keyValue, reflect.Zero(valueType)) // Set to nil pointer
 					if t.verboseDebug && t.logger != nil {
-						t.logger.Debug("TomlFeeder: Set nil pointer for null value", "key", key)
+						t.logger.Debug("TomlFeeder: Set nil pointer for null value", "keyPresent", key != "")
 					}
 				} else if valueMap, ok := value.(map[string]interface{}); ok {
 					// Create a new instance of the struct type
@@ -552,11 +555,11 @@ func (t *TomlFeeder) setMapFromTOML(field reflect.Value, tomlData map[string]int
 					newMap.SetMapIndex(keyValue, ptrValue)
 
 					if t.verboseDebug && t.logger != nil {
-						t.logger.Debug("TomlFeeder: Successfully processed pointer to struct map entry", "key", key, "structType", elemType)
+						t.logger.Debug("TomlFeeder: Successfully processed pointer to struct map entry", "keyPresent", key != "", "structType", elemType)
 					}
 				} else {
 					if t.verboseDebug && t.logger != nil {
-						t.logger.Debug("TomlFeeder: Map entry is not a map", "key", key, "valueType", reflect.TypeOf(value))
+						t.logger.Debug("TomlFeeder: Map entry is not a map", "keyPresent", key != "", "valueType", reflect.TypeOf(value))
 					}
 				}
 			}
@@ -580,7 +583,7 @@ func (t *TomlFeeder) setMapFromTOML(field reflect.Value, tomlData map[string]int
 						newMap.SetMapIndex(keyValue, ptrValue)
 					} else {
 						if t.verboseDebug && t.logger != nil {
-							t.logger.Debug("TomlFeeder: Cannot convert map value for pointer type", "key", key, "valueType", valueReflect.Type(), "targetType", elemType)
+							t.logger.Debug("TomlFeeder: Cannot convert map value for pointer type", "keyPresent", key != "", "valueType", valueReflect.Type(), "targetType", elemType)
 						}
 					}
 				}
@@ -601,7 +604,7 @@ func (t *TomlFeeder) setMapFromTOML(field reflect.Value, tomlData map[string]int
 				newMap.SetMapIndex(keyValue, convertedValue)
 			} else {
 				if t.verboseDebug && t.logger != nil {
-					t.logger.Debug("TomlFeeder: Cannot convert map value", "key", key, "valueType", valueReflect.Type(), "targetType", valueType)
+					t.logger.Debug("TomlFeeder: Cannot convert map value", "keyPresent", key != "", "valueType", valueReflect.Type(), "targetType", valueType)
 				}
 			}
 		}
@@ -616,7 +619,7 @@ func (t *TomlFeeder) setMapFromTOML(field reflect.Value, tomlData map[string]int
 				newMap.SetMapIndex(keyValue, convertedValue)
 			} else {
 				if t.verboseDebug && t.logger != nil {
-					t.logger.Debug("TomlFeeder: Cannot convert map value", "key", key, "valueType", valueReflect.Type(), "targetType", valueType)
+					t.logger.Debug("TomlFeeder: Cannot convert map value", "keyPresent", key != "", "valueType", valueReflect.Type(), "targetType", valueType)
 				}
 			}
 		}

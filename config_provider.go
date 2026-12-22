@@ -343,7 +343,10 @@ func NewConfig() *Config {
 	}
 }
 
-// SetVerboseDebug enables or disables verbose debug logging
+// SetVerboseDebug enables or disables metadata-only diagnostics. Built-in feeders
+// and trackers do not log configuration values, dynamic keys, or raw value-bearing errors.
+// Returned errors from third-party feeders and programmatic field tracking data
+// can still contain application-provided data; custom callers must treat them as sensitive.
 func (c *Config) SetVerboseDebug(enabled bool, logger Logger) *Config {
 	c.VerboseDebug = enabled
 	c.Logger = logger
@@ -422,22 +425,22 @@ func (c *Config) SetFieldTracker(tracker FieldTracker) *Config {
 // This allows module-aware feeders to customize their behavior based on the module name
 func (c *Config) FeedWithModuleContext(target any, moduleName string) error {
 	if c.VerboseDebug && c.Logger != nil {
-		c.Logger.Debug("Starting module-aware config feed", "targetType", reflect.TypeOf(target), "moduleName", moduleName, "feedersCount", len(c.Feeders))
+		c.Logger.Debug("Starting module-aware config feed", "targetType", reflect.TypeOf(target), "modulePresent", moduleName != "", "feedersCount", len(c.Feeders))
 	}
 
 	for i, f := range c.Feeders {
 		if c.VerboseDebug && c.Logger != nil {
-			c.Logger.Debug("Applying feeder with module context", "feederIndex", i, "feederType", fmt.Sprintf("%T", f), "moduleName", moduleName)
+			c.Logger.Debug("Applying feeder with module context", "feederIndex", i, "feederType", fmt.Sprintf("%T", f), "modulePresent", moduleName != "")
 		}
 
 		// Try module-aware feeder first if available
 		if maf, ok := f.(ModuleAwareFeeder); ok {
 			if c.VerboseDebug && c.Logger != nil {
-				c.Logger.Debug("Using ModuleAwareFeeder", "feederType", fmt.Sprintf("%T", f), "moduleName", moduleName)
+				c.Logger.Debug("Using ModuleAwareFeeder", "feederType", fmt.Sprintf("%T", f), "modulePresent", moduleName != "")
 			}
 			if err := maf.FeedWithModuleContext(target, moduleName); err != nil {
 				if c.VerboseDebug && c.Logger != nil {
-					c.Logger.Debug("ModuleAwareFeeder failed", "feederType", fmt.Sprintf("%T", f), "error", err)
+					c.Logger.Debug("ModuleAwareFeeder failed", "feederType", fmt.Sprintf("%T", f), "errorType", fmt.Sprintf("%T", err))
 				}
 				return fmt.Errorf("config feeder error: %w: %w", ErrConfigFeederError, err)
 			}
@@ -448,7 +451,7 @@ func (c *Config) FeedWithModuleContext(target any, moduleName string) error {
 			}
 			if err := f.Feed(target); err != nil {
 				if c.VerboseDebug && c.Logger != nil {
-					c.Logger.Debug("Regular Feed method failed", "feederType", fmt.Sprintf("%T", f), "error", err)
+					c.Logger.Debug("Regular Feed method failed", "feederType", fmt.Sprintf("%T", f), "errorType", fmt.Sprintf("%T", err))
 				}
 				return fmt.Errorf("config feeder error: %w: %w", ErrConfigFeederError, err)
 			}
@@ -461,33 +464,33 @@ func (c *Config) FeedWithModuleContext(target any, moduleName string) error {
 
 	// Apply defaults and validate config
 	if c.VerboseDebug && c.Logger != nil {
-		c.Logger.Debug("Validating config", "moduleName", moduleName)
+		c.Logger.Debug("Validating config", "modulePresent", moduleName != "")
 	}
 
 	if err := ValidateConfig(target); err != nil {
 		if c.VerboseDebug && c.Logger != nil {
-			c.Logger.Debug("Config validation failed", "moduleName", moduleName, "error", err)
+			c.Logger.Debug("Config validation failed", "modulePresent", moduleName != "", "errorType", fmt.Sprintf("%T", err))
 		}
 		return fmt.Errorf("config validation error for %s: %w", moduleName, err)
 	}
 
 	if c.VerboseDebug && c.Logger != nil {
-		c.Logger.Debug("Config validation succeeded", "moduleName", moduleName)
+		c.Logger.Debug("Config validation succeeded", "modulePresent", moduleName != "")
 	}
 
 	// Call Setup if implemented
 	if setupable, ok := target.(ConfigSetup); ok {
 		if c.VerboseDebug && c.Logger != nil {
-			c.Logger.Debug("Calling Setup for config", "moduleName", moduleName)
+			c.Logger.Debug("Calling Setup for config", "modulePresent", moduleName != "")
 		}
 		if err := setupable.Setup(); err != nil {
 			if c.VerboseDebug && c.Logger != nil {
-				c.Logger.Debug("Config setup failed", "moduleName", moduleName, "error", err)
+				c.Logger.Debug("Config setup failed", "modulePresent", moduleName != "", "errorType", fmt.Sprintf("%T", err))
 			}
 			return fmt.Errorf("%w for %s: %w", ErrConfigSetupError, moduleName, err)
 		}
 		if c.VerboseDebug && c.Logger != nil {
-			c.Logger.Debug("Config setup succeeded", "moduleName", moduleName)
+			c.Logger.Debug("Config setup succeeded", "modulePresent", moduleName != "")
 		}
 	}
 
@@ -512,23 +515,23 @@ func (c *Config) Feed() error {
 		// Feed each struct key with each feeder
 		for key, target := range c.StructKeys {
 			if c.VerboseDebug && c.Logger != nil {
-				c.Logger.Debug("Processing struct key", "key", key, "targetType", reflect.TypeOf(target))
+				c.Logger.Debug("Processing struct key", "keyPresent", key != "", "targetType", reflect.TypeOf(target))
 			}
 
 			for i, f := range sortedFeeders {
 				if c.VerboseDebug && c.Logger != nil {
-					c.Logger.Debug("Applying feeder to struct", "key", key, "feederIndex", i, "feederType", fmt.Sprintf("%T", f))
+					c.Logger.Debug("Applying feeder to struct", "keyPresent", key != "", "feederIndex", i, "feederType", fmt.Sprintf("%T", f))
 				}
 
 				// Try module-aware feeder first if this is a section config (not main config)
 				if key != mainConfigSection {
 					if maf, ok := f.(ModuleAwareFeeder); ok {
 						if c.VerboseDebug && c.Logger != nil {
-							c.Logger.Debug("Using ModuleAwareFeeder for section", "key", key, "feederType", fmt.Sprintf("%T", f))
+							c.Logger.Debug("Using ModuleAwareFeeder for section", "keyPresent", key != "", "feederType", fmt.Sprintf("%T", f))
 						}
 						if err := maf.FeedWithModuleContext(target, key); err != nil {
 							if c.VerboseDebug && c.Logger != nil {
-								c.Logger.Debug("ModuleAwareFeeder Feed method failed", "key", key, "feederType", fmt.Sprintf("%T", f), "error", err)
+								c.Logger.Debug("ModuleAwareFeeder Feed method failed", "keyPresent", key != "", "feederType", fmt.Sprintf("%T", f), "errorType", fmt.Sprintf("%T", err))
 							}
 							return fmt.Errorf("config feeder error: %w: %w", ErrConfigFeederError, err)
 						}
@@ -536,7 +539,7 @@ func (c *Config) Feed() error {
 						// Fall back to regular Feed method for non-module-aware feeders
 						if err := f.Feed(target); err != nil {
 							if c.VerboseDebug && c.Logger != nil {
-								c.Logger.Debug("Regular Feed method failed", "key", key, "feederType", fmt.Sprintf("%T", f), "error", err)
+								c.Logger.Debug("Regular Feed method failed", "keyPresent", key != "", "feederType", fmt.Sprintf("%T", f), "errorType", fmt.Sprintf("%T", err))
 							}
 							return fmt.Errorf("config feeder error: %w: %w", ErrConfigFeederError, err)
 						}
@@ -545,7 +548,7 @@ func (c *Config) Feed() error {
 					// Use regular Feed method for main config
 					if err := f.Feed(target); err != nil {
 						if c.VerboseDebug && c.Logger != nil {
-							c.Logger.Debug("Feeder Feed method failed", "key", key, "feederType", fmt.Sprintf("%T", f), "error", err)
+							c.Logger.Debug("Feeder Feed method failed", "keyPresent", key != "", "feederType", fmt.Sprintf("%T", f), "errorType", fmt.Sprintf("%T", err))
 						}
 						return fmt.Errorf("config feeder error: %w: %w", ErrConfigFeederError, err)
 					}
@@ -554,51 +557,51 @@ func (c *Config) Feed() error {
 				// Also try ComplexFeeder if available (for instance-aware feeders)
 				if cf, ok := f.(ComplexFeeder); ok {
 					if c.VerboseDebug && c.Logger != nil {
-						c.Logger.Debug("Applying ComplexFeeder FeedKey", "key", key, "feederType", fmt.Sprintf("%T", f))
+						c.Logger.Debug("Applying ComplexFeeder FeedKey", "keyPresent", key != "", "feederType", fmt.Sprintf("%T", f))
 					}
 
 					if err := cf.FeedKey(key, target); err != nil {
 						if c.VerboseDebug && c.Logger != nil {
-							c.Logger.Debug("ComplexFeeder FeedKey failed", "key", key, "feederType", fmt.Sprintf("%T", f), "error", err)
+							c.Logger.Debug("ComplexFeeder FeedKey failed", "keyPresent", key != "", "feederType", fmt.Sprintf("%T", f), "errorType", fmt.Sprintf("%T", err))
 						}
 						return fmt.Errorf("config feeder error: %w: %w", ErrConfigFeederError, err)
 					}
 				}
 
 				if c.VerboseDebug && c.Logger != nil {
-					c.Logger.Debug("Feeder applied successfully", "key", key, "feederType", fmt.Sprintf("%T", f))
+					c.Logger.Debug("Feeder applied successfully", "keyPresent", key != "", "feederType", fmt.Sprintf("%T", f))
 				}
 			}
 
 			// Apply defaults and validate config
 			if c.VerboseDebug && c.Logger != nil {
-				c.Logger.Debug("Validating config for struct key", "key", key)
+				c.Logger.Debug("Validating config for struct key", "keyPresent", key != "")
 			}
 
 			if err := ValidateConfig(target); err != nil {
 				if c.VerboseDebug && c.Logger != nil {
-					c.Logger.Debug("Config validation failed", "key", key, "error", err)
+					c.Logger.Debug("Config validation failed", "keyPresent", key != "", "errorType", fmt.Sprintf("%T", err))
 				}
 				return fmt.Errorf("config validation error for %s: %w", key, err)
 			}
 
 			if c.VerboseDebug && c.Logger != nil {
-				c.Logger.Debug("Config validation succeeded", "key", key)
+				c.Logger.Debug("Config validation succeeded", "keyPresent", key != "")
 			}
 
 			// Call Setup if implemented
 			if setupable, ok := target.(ConfigSetup); ok {
 				if c.VerboseDebug && c.Logger != nil {
-					c.Logger.Debug("Calling Setup for config", "key", key)
+					c.Logger.Debug("Calling Setup for config", "keyPresent", key != "")
 				}
 				if err := setupable.Setup(); err != nil {
 					if c.VerboseDebug && c.Logger != nil {
-						c.Logger.Debug("Config setup failed", "key", key, "error", err)
+						c.Logger.Debug("Config setup failed", "keyPresent", key != "", "errorType", fmt.Sprintf("%T", err))
 					}
 					return fmt.Errorf("%w for %s: %w", ErrConfigSetupError, key, err)
 				}
 				if c.VerboseDebug && c.Logger != nil {
-					c.Logger.Debug("Config setup succeeded", "key", key)
+					c.Logger.Debug("Config setup succeeded", "keyPresent", key != "")
 				}
 			}
 		}
@@ -675,8 +678,8 @@ func loadAppConfig(app *StdApplication) error {
 		if DetectBaseConfigStructure() {
 			if app.IsVerboseConfig() {
 				app.logger.Debug("Auto-detected base configuration structure",
-					"configDir", BaseConfigSettings.ConfigDir,
-					"environment", BaseConfigSettings.Environment)
+					"configDirPresent", BaseConfigSettings.ConfigDir != "",
+					"environmentPresent", BaseConfigSettings.Environment != "")
 			}
 		}
 	}
@@ -705,8 +708,8 @@ func loadAppConfig(app *StdApplication) error {
 			effectiveFeeders = append(effectiveFeeders, baseFeeder)
 			if app.IsVerboseConfig() {
 				app.logger.Debug("Added base config feeder",
-					"configDir", BaseConfigSettings.ConfigDir,
-					"environment", BaseConfigSettings.Environment)
+					"configDirPresent", BaseConfigSettings.ConfigDir != "",
+					"environmentPresent", BaseConfigSettings.Environment != "")
 			}
 		}
 	}
@@ -759,7 +762,7 @@ func loadAppConfig(app *StdApplication) error {
 	// Feed all configs at once
 	if err := cfgBuilder.Feed(); err != nil {
 		if app.IsVerboseConfig() {
-			app.logger.Debug("Configuration feeding failed", "error", err)
+			app.logger.Debug("Configuration feeding failed", "errorType", fmt.Sprintf("%T", err))
 		}
 		return err
 	}
@@ -767,7 +770,7 @@ func loadAppConfig(app *StdApplication) error {
 	// Apply instance-aware feeding for supported configurations AFTER regular feeding
 	if err := applyInstanceAwareFeeding(app, tempConfigs); err != nil {
 		if app.IsVerboseConfig() {
-			app.logger.Debug("Instance-aware feeding failed", "error", err)
+			app.logger.Debug("Instance-aware feeding failed", "errorType", fmt.Sprintf("%T", err))
 		}
 		return err
 	}
@@ -828,12 +831,12 @@ func processMainConfig(app *StdApplication, cfgBuilder *Config, tempConfigs map[
 	}
 
 	if app.IsVerboseConfig() {
-		app.logger.Debug("Processing main configuration", "configType", reflect.TypeOf(mainCfg), "section", mainConfigSection)
+		app.logger.Debug("Processing main configuration", "configType", reflect.TypeOf(mainCfg), "sectionPresent", true)
 	}
 
 	tempMainCfg, mainCfgInfo, err := createTempConfig(mainCfg)
 	if err != nil {
-		app.logger.Warn("Failed to create temp config, skipping main config", "error", err)
+		app.logger.Warn("Failed to create temp config, skipping main config", "errorType", fmt.Sprintf("%T", err))
 		return false
 	}
 
@@ -842,7 +845,7 @@ func processMainConfig(app *StdApplication, cfgBuilder *Config, tempConfigs map[
 	app.logger.Debug("Added main config for loading", "type", reflect.TypeOf(mainCfg))
 
 	if app.IsVerboseConfig() {
-		app.logger.Debug("Main configuration prepared for feeding", "section", mainConfigSection)
+		app.logger.Debug("Main configuration prepared for feeding", "sectionPresent", true)
 	}
 
 	return true
@@ -858,28 +861,28 @@ func processSectionConfigs(app *StdApplication, cfgBuilder *Config, tempConfigs 
 
 	for sectionKey, provider := range app.cfgSections {
 		if app.IsVerboseConfig() {
-			app.logger.Debug("Processing configuration section", "section", sectionKey, "providerType", fmt.Sprintf("%T", provider))
+			app.logger.Debug("Processing configuration section", "sectionPresent", sectionKey != "", "providerType", fmt.Sprintf("%T", provider))
 		}
 
 		if provider == nil {
-			app.logger.Warn("Skipping nil config provider", "section", sectionKey)
+			app.logger.Warn("Skipping nil config provider", "sectionPresent", sectionKey != "")
 			continue
 		}
 
 		sectionCfg := provider.GetConfig()
 		if sectionCfg == nil {
-			app.logger.Warn("Skipping section with nil config", "section", sectionKey)
+			app.logger.Warn("Skipping section with nil config", "sectionPresent", sectionKey != "")
 			continue
 		}
 
 		if app.IsVerboseConfig() {
-			app.logger.Debug("Section config retrieved", "section", sectionKey, "configType", reflect.TypeOf(sectionCfg))
+			app.logger.Debug("Section config retrieved", "sectionPresent", sectionKey != "", "configType", reflect.TypeOf(sectionCfg))
 		}
 
 		tempSectionCfg, sectionInfo, err := createTempConfig(sectionCfg)
 		if err != nil {
 			app.logger.Warn("Failed to create temp config for section, skipping",
-				"section", sectionKey, "error", err)
+				"sectionPresent", sectionKey != "", "errorType", fmt.Sprintf("%T", err))
 			continue
 		}
 
@@ -888,10 +891,10 @@ func processSectionConfigs(app *StdApplication, cfgBuilder *Config, tempConfigs 
 		hasValidSections = true
 
 		app.logger.Debug("Added section config for loading",
-			"section", sectionKey, "type", reflect.TypeOf(sectionCfg))
+			"sectionPresent", sectionKey != "", "type", reflect.TypeOf(sectionCfg))
 
 		if app.IsVerboseConfig() {
-			app.logger.Debug("Section configuration prepared for feeding", "section", sectionKey)
+			app.logger.Debug("Section configuration prepared for feeding", "sectionPresent", sectionKey != "")
 		}
 	}
 
@@ -916,7 +919,7 @@ func applyConfigUpdates(app *StdApplication, tempConfigs map[string]configInfo) 
 			continue
 		}
 		updateSectionConfig(app, sectionKey, info)
-		app.logger.Debug("Updated section config", "section", sectionKey)
+		app.logger.Debug("Updated section config", "sectionPresent", sectionKey != "")
 	}
 }
 
@@ -942,13 +945,13 @@ func applyInstanceAwareFeeding(app *StdApplication, tempConfigs map[string]confi
 		iaProvider, isInstanceAware := provider.(*InstanceAwareConfigProvider)
 		if !isInstanceAware {
 			if app.IsVerboseConfig() {
-				app.logger.Debug("Section provider is not instance-aware, skipping", "section", sectionKey)
+				app.logger.Debug("Section provider is not instance-aware, skipping", "sectionPresent", sectionKey != "")
 			}
 			continue
 		}
 
 		if app.IsVerboseConfig() {
-			app.logger.Debug("Processing instance-aware section", "section", sectionKey)
+			app.logger.Debug("Processing instance-aware section", "sectionPresent", sectionKey != "")
 		}
 
 		// Get the config from the temporary config that was just fed with YAML/ENV data
@@ -964,7 +967,7 @@ func applyInstanceAwareFeeding(app *StdApplication, tempConfigs map[string]confi
 		instanceSupport, supportsInstances := tempConfig.(InstanceAwareConfigSupport)
 		if !supportsInstances {
 			if app.IsVerboseConfig() {
-				app.logger.Debug("Config does not support instances, skipping", "section", sectionKey)
+				app.logger.Debug("Config does not support instances, skipping", "sectionPresent", sectionKey != "")
 			}
 			continue
 		}
@@ -973,19 +976,19 @@ func applyInstanceAwareFeeding(app *StdApplication, tempConfigs map[string]confi
 		instances := instanceSupport.GetInstanceConfigs()
 		if len(instances) == 0 {
 			if app.IsVerboseConfig() {
-				app.logger.Debug("No instances found for section", "section", sectionKey)
+				app.logger.Debug("No instances found for section", "sectionPresent", sectionKey != "")
 			}
 			continue
 		}
 
 		if app.IsVerboseConfig() {
-			app.logger.Debug("Found instances for section", "section", sectionKey, "instanceCount", len(instances))
+			app.logger.Debug("Found instances for section", "sectionPresent", sectionKey != "", "instanceCount", len(instances))
 		}
 
 		// Get the prefix function
 		prefixFunc := iaProvider.GetInstancePrefixFunc()
 		if prefixFunc == nil {
-			app.logger.Warn("Instance-aware provider missing prefix function", "section", sectionKey)
+			app.logger.Warn("Instance-aware provider missing prefix function", "sectionPresent", sectionKey != "")
 			continue
 		}
 
@@ -1002,17 +1005,17 @@ func applyInstanceAwareFeeding(app *StdApplication, tempConfigs map[string]confi
 		// Feed each instance
 		for instanceKey, instanceConfig := range instances {
 			if app.IsVerboseConfig() {
-				app.logger.Debug("Feeding instance configuration", "section", sectionKey, "instance", instanceKey)
+				app.logger.Debug("Feeding instance configuration", "sectionPresent", sectionKey != "", "instancePresent", instanceKey != "")
 			}
 
 			if err := instanceFeeder.FeedKey(instanceKey, instanceConfig); err != nil {
 				app.logger.Warn("Failed to feed instance configuration",
-					"section", sectionKey, "instance", instanceKey, "error", err)
+					"sectionPresent", sectionKey != "", "instancePresent", instanceKey != "", "errorType", fmt.Sprintf("%T", err))
 				continue
 			}
 
 			if app.IsVerboseConfig() {
-				app.logger.Debug("Successfully fed instance configuration", "section", sectionKey, "instance", instanceKey)
+				app.logger.Debug("Successfully fed instance configuration", "sectionPresent", sectionKey != "", "instancePresent", instanceKey != "")
 			}
 		}
 	}
@@ -1221,7 +1224,7 @@ func updateSectionConfig(app *StdApplication, sectionKey string, info configInfo
 	if info.isPtr {
 		info.originalVal.Elem().Set(info.tempVal.Elem())
 	} else {
-		app.logger.Debug("Creating new provider for section", "section", sectionKey)
+		app.logger.Debug("Creating new provider for section", "sectionPresent", sectionKey != "")
 		app.cfgSections[sectionKey] = NewStdConfigProvider(info.tempVal.Elem().Interface())
 	}
 }

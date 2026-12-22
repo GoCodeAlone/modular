@@ -32,7 +32,7 @@ func parseDotEnvFile(filename string) (map[string]string, error) {
 		// Parse key=value pairs
 		idx := strings.Index(line, "=")
 		if idx == -1 {
-			return nil, fmt.Errorf("%w at line %d: %s", ErrDotEnvInvalidLineFormat, lineNum, line)
+			return nil, fmt.Errorf("%w at line %d", ErrDotEnvInvalidLineFormat, lineNum)
 		}
 
 		key := strings.TrimSpace(line[:idx])
@@ -209,4 +209,19 @@ func GetGlobalEnvCatalog() *EnvCatalog {
 // ResetGlobalEnvCatalog resets the global environment catalog (useful for testing)
 func ResetGlobalEnvCatalog() {
 	globalEnvCatalog = NewEnvCatalog()
+}
+
+// configSourceKind exposes only a fixed source category, not a caller-supplied
+// catalog source string (which may include filenames or sensitive metadata).
+func configSourceKind(source string) string {
+	switch {
+	case source == "os_env":
+		return "os_env"
+	case strings.HasPrefix(source, "dotenv:"):
+		return "dotenv"
+	case source == "":
+		return "unknown"
+	default:
+		return "other"
+	}
 }

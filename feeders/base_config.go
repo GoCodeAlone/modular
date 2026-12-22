@@ -38,7 +38,7 @@ func (b *BaseConfigFeeder) SetVerboseDebug(enabled bool, logger interface{ Debug
 	b.verboseDebug = enabled
 	b.logger = logger
 	if enabled && logger != nil {
-		b.logger.Debug("Verbose BaseConfig feeder debugging enabled", "baseDir", b.BaseDir, "environment", b.Environment)
+		b.logger.Debug("Verbose BaseConfig feeder debugging enabled", "baseDirPresent", b.BaseDir != "", "environmentPresent", b.Environment != "")
 	}
 }
 
@@ -51,8 +51,8 @@ func (b *BaseConfigFeeder) SetFieldTracker(tracker FieldTracker) {
 func (b *BaseConfigFeeder) Feed(structure interface{}) error {
 	if b.verboseDebug && b.logger != nil {
 		b.logger.Debug("BaseConfigFeeder: Starting feed process",
-			"baseDir", b.BaseDir,
-			"environment", b.Environment,
+			"baseDirPresent", b.BaseDir != "",
+			"environmentPresent", b.Environment != "",
 			"structureType", reflect.TypeOf(structure))
 	}
 
@@ -60,7 +60,7 @@ func (b *BaseConfigFeeder) Feed(structure interface{}) error {
 	baseConfig, err := b.loadBaseConfig()
 	if err != nil {
 		if b.verboseDebug && b.logger != nil {
-			b.logger.Debug("BaseConfigFeeder: Failed to load base config", "error", err)
+			b.logger.Debug("BaseConfigFeeder: Failed to load base config", "errorType", fmt.Sprintf("%T", err))
 		}
 		return fmt.Errorf("failed to load base config: %w", err)
 	}
@@ -69,7 +69,7 @@ func (b *BaseConfigFeeder) Feed(structure interface{}) error {
 	envConfig, err := b.loadEnvironmentConfig()
 	if err != nil {
 		if b.verboseDebug && b.logger != nil {
-			b.logger.Debug("BaseConfigFeeder: Failed to load environment config", "error", err)
+			b.logger.Debug("BaseConfigFeeder: Failed to load environment config", "errorType", fmt.Sprintf("%T", err))
 		}
 		return fmt.Errorf("failed to load environment config: %w", err)
 	}
@@ -81,7 +81,7 @@ func (b *BaseConfigFeeder) Feed(structure interface{}) error {
 	err = b.applyConfigToStruct(mergedConfig, structure)
 	if err != nil {
 		if b.verboseDebug && b.logger != nil {
-			b.logger.Debug("BaseConfigFeeder: Failed to apply config to struct", "error", err)
+			b.logger.Debug("BaseConfigFeeder: Failed to apply config to struct", "errorType", fmt.Sprintf("%T", err))
 		}
 		return fmt.Errorf("failed to apply merged config: %w", err)
 	}
@@ -97,7 +97,7 @@ func (b *BaseConfigFeeder) Feed(structure interface{}) error {
 func (b *BaseConfigFeeder) FeedKey(key string, target interface{}) error {
 	if b.verboseDebug && b.logger != nil {
 		b.logger.Debug("BaseConfigFeeder: Starting FeedKey process",
-			"key", key,
+			"keyPresent", key != "",
 			"targetType", reflect.TypeOf(target))
 	}
 
@@ -105,7 +105,7 @@ func (b *BaseConfigFeeder) FeedKey(key string, target interface{}) error {
 	baseConfig, err := b.loadBaseConfigForKey(key)
 	if err != nil {
 		if b.verboseDebug && b.logger != nil {
-			b.logger.Debug("BaseConfigFeeder: Failed to load base config for key", "key", key, "error", err)
+			b.logger.Debug("BaseConfigFeeder: Failed to load base config for key", "keyPresent", key != "", "errorType", fmt.Sprintf("%T", err))
 		}
 		return fmt.Errorf("failed to load base config for key %s: %w", key, err)
 	}
@@ -114,7 +114,7 @@ func (b *BaseConfigFeeder) FeedKey(key string, target interface{}) error {
 	envConfig, err := b.loadEnvironmentConfigForKey(key)
 	if err != nil {
 		if b.verboseDebug && b.logger != nil {
-			b.logger.Debug("BaseConfigFeeder: Failed to load environment config for key", "key", key, "error", err)
+			b.logger.Debug("BaseConfigFeeder: Failed to load environment config for key", "keyPresent", key != "", "errorType", fmt.Sprintf("%T", err))
 		}
 		return fmt.Errorf("failed to load environment config for key %s: %w", key, err)
 	}
@@ -126,13 +126,13 @@ func (b *BaseConfigFeeder) FeedKey(key string, target interface{}) error {
 	err = b.applyConfigToStruct(mergedConfig, target)
 	if err != nil {
 		if b.verboseDebug && b.logger != nil {
-			b.logger.Debug("BaseConfigFeeder: Failed to apply config for key", "key", key, "error", err)
+			b.logger.Debug("BaseConfigFeeder: Failed to apply config for key", "keyPresent", key != "", "errorType", fmt.Sprintf("%T", err))
 		}
 		return fmt.Errorf("failed to apply merged config for key %s: %w", key, err)
 	}
 
 	if b.verboseDebug && b.logger != nil {
-		b.logger.Debug("BaseConfigFeeder: FeedKey completed successfully", "key", key)
+		b.logger.Debug("BaseConfigFeeder: FeedKey completed successfully", "keyPresent", key != "")
 	}
 
 	return nil
@@ -143,7 +143,7 @@ func (b *BaseConfigFeeder) loadBaseConfig() (map[string]interface{}, error) {
 	baseConfigPath := b.findConfigFile(filepath.Join(b.BaseDir, "base"), "default")
 	if baseConfigPath == "" {
 		if b.verboseDebug && b.logger != nil {
-			b.logger.Debug("BaseConfigFeeder: No base config file found", "baseDir", filepath.Join(b.BaseDir, "base"))
+			b.logger.Debug("BaseConfigFeeder: No base config file found", "baseDirPresent", b.BaseDir != "")
 		}
 		return make(map[string]interface{}), nil // Return empty config if no base file exists
 	}
@@ -157,7 +157,7 @@ func (b *BaseConfigFeeder) loadEnvironmentConfig() (map[string]interface{}, erro
 	if envConfigPath == "" {
 		if b.verboseDebug && b.logger != nil {
 			b.logger.Debug("BaseConfigFeeder: No environment config file found",
-				"envDir", filepath.Join(b.BaseDir, "environments", b.Environment))
+				"baseDirPresent", b.BaseDir != "")
 		}
 		return make(map[string]interface{}), nil // Return empty config if no env file exists
 	}
@@ -171,8 +171,8 @@ func (b *BaseConfigFeeder) loadBaseConfigForKey(key string) (map[string]interfac
 	if baseConfigPath == "" {
 		if b.verboseDebug && b.logger != nil {
 			b.logger.Debug("BaseConfigFeeder: No base tenant config found",
-				"key", key,
-				"baseDir", filepath.Join(b.BaseDir, "base", "tenants"))
+				"keyPresent", key != "",
+				"baseDirPresent", b.BaseDir != "")
 		}
 		return make(map[string]interface{}), nil
 	}
@@ -186,8 +186,8 @@ func (b *BaseConfigFeeder) loadEnvironmentConfigForKey(key string) (map[string]i
 	if envConfigPath == "" {
 		if b.verboseDebug && b.logger != nil {
 			b.logger.Debug("BaseConfigFeeder: No environment tenant config found",
-				"key", key,
-				"envDir", filepath.Join(b.BaseDir, "environments", b.Environment, "tenants"))
+				"keyPresent", key != "",
+				"baseDirPresent", b.BaseDir != "")
 		}
 		return make(map[string]interface{}), nil
 	}
@@ -205,7 +205,7 @@ func (b *BaseConfigFeeder) findConfigFile(dir, name string) string {
 		configPath := filepath.Join(dir, name+ext)
 		if _, err := os.Stat(configPath); err == nil {
 			if b.verboseDebug && b.logger != nil {
-				b.logger.Debug("BaseConfigFeeder: Found config file", "path", configPath)
+				b.logger.Debug("BaseConfigFeeder: Found config file", "pathPresent", configPath != "")
 			}
 			return configPath
 		}
@@ -218,7 +218,7 @@ func (b *BaseConfigFeeder) findConfigFile(dir, name string) string {
 // based on the file extension (.yaml, .yml, .json, .toml)
 func (b *BaseConfigFeeder) loadConfigFile(filePath string) (map[string]interface{}, error) {
 	if b.verboseDebug && b.logger != nil {
-		b.logger.Debug("BaseConfigFeeder: Loading config file", "path", filePath)
+		b.logger.Debug("BaseConfigFeeder: Loading config file", "pathPresent", filePath != "")
 	}
 
 	data, err := os.ReadFile(filePath)
@@ -250,7 +250,7 @@ func (b *BaseConfigFeeder) loadConfigFile(filePath string) (map[string]interface
 	}
 
 	if b.verboseDebug && b.logger != nil {
-		b.logger.Debug("BaseConfigFeeder: Successfully loaded config file", "path", filePath, "format", ext, "keys", len(config))
+		b.logger.Debug("BaseConfigFeeder: Successfully loaded config file", "pathPresent", filePath != "", "format", ext, "keys", len(config))
 	}
 
 	return config, nil
