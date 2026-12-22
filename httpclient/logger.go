@@ -4,6 +4,7 @@ package httpclient
 import (
 	"bytes"
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -15,6 +16,19 @@ import (
 	"time"
 
 	"github.com/GoCodeAlone/modular"
+)
+
+var (
+	errInvalidHTTPLogDirectory       = errors.New("invalid HTTP log directory")
+	errCreateHTTPLogParent           = errors.New("failed to create HTTP log parent")
+	errOpenHTTPLogParent             = errors.New("failed to open HTTP log parent")
+	errCreatePrivateHTTPLogDirectory = errors.New("failed to create private HTTP log directory")
+	errUnsafeHTTPLogDirectory        = errors.New("unsafe HTTP log directory")
+	errOpenPrivateHTTPLogDirectory   = errors.New("failed to open private HTTP log directory")
+	errVerifyHTTPLogDirectory        = errors.New("failed to verify HTTP log directory")
+	errHTTPLogDirectoryChanged       = errors.New("HTTP log directory changed")
+	errRestrictHTTPLogDirectory      = errors.New("failed to restrict HTTP log directory")
+	errHTTPLogDirectoryUnavailable   = errors.New("HTTP log directory unavailable")
 )
 
 // sanitizeForFilename replaces unsafe filename characters and ensures no directory traversal or special segments are allowed.
@@ -79,15 +93,15 @@ func NewFileLogger(baseDir string, logger modular.Logger) (*FileLogger, error) {
 	// resolve the original path or escape its pinned directory.
 	absolute, err := filepath.Abs(baseDir)
 	if err != nil {
-		return nil, fmt.Errorf("invalid HTTP log directory")
+		return nil, errInvalidHTTPLogDirectory
 	}
 	parentPath := filepath.Dir(absolute)
 	if err := os.MkdirAll(parentPath, 0700); err != nil {
-		return nil, fmt.Errorf("failed to create HTTP log parent")
+		return nil, errCreateHTTPLogParent
 	}
 	parent, err := os.OpenRoot(parentPath)
 	if err != nil {
-		return nil, fmt.Errorf("failed to open HTTP log parent")
+		return nil, errOpenHTTPLogParent
 	}
 	defer parent.Close()
 	base, err := privateLogDirectory(parent, filepath.Base(absolute))
@@ -124,31 +138,31 @@ func NewFileLogger(baseDir string, logger modular.Logger) (*FileLogger, error) {
 // opened descriptor, not by a path-based chmod which could race a symlink.
 func privateLogDirectory(parent *os.Root, name string) (*os.Root, error) {
 	if err := parent.Mkdir(name, 0700); err != nil && !os.IsExist(err) {
-		return nil, fmt.Errorf("failed to create private HTTP log directory")
+		return nil, errCreatePrivateHTTPLogDirectory
 	}
 	before, err := parent.Lstat(name)
 	if err != nil || !before.IsDir() || before.Mode()&os.ModeSymlink != 0 {
-		return nil, fmt.Errorf("unsafe HTTP log directory")
+		return nil, errUnsafeHTTPLogDirectory
 	}
 	root, err := parent.OpenRoot(name)
 	if err != nil {
-		return nil, fmt.Errorf("failed to open private HTTP log directory")
+		return nil, errOpenPrivateHTTPLogDirectory
 	}
 	handle, err := root.Open(".")
 	if err != nil {
 		root.Close()
-		return nil, fmt.Errorf("failed to verify HTTP log directory")
+		return nil, errVerifyHTTPLogDirectory
 	}
 	defer handle.Close()
 	actual, err := handle.Stat()
 	if err != nil || !os.SameFile(before, actual) {
 		root.Close()
-		return nil, fmt.Errorf("HTTP log directory changed")
+		return nil, errHTTPLogDirectoryChanged
 	}
 	if runtime.GOOS != "windows" && actual.Mode().Perm() != 0700 {
 		if err := handle.Chmod(0700); err != nil {
 			root.Close()
-			return nil, fmt.Errorf("failed to restrict HTTP log directory")
+			return nil, errRestrictHTTPLogDirectory
 		}
 	}
 	return root, nil
@@ -217,7 +231,7 @@ func (f *FileLogger) writePrivateLog(dir, label, id, content string) error {
 	defer f.mu.Unlock()
 	root := f.roots[dir]
 	if root == nil {
-		return fmt.Errorf("HTTP log directory unavailable")
+		return errHTTPLogDirectoryUnavailable
 	}
 	file, err := root.OpenFile(name, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600) //nolint:gosec // name is generated solely from fixed labels, hashes and time
 	if err != nil {
@@ -228,7 +242,10 @@ func (f *FileLogger) writePrivateLog(dir, label, id, content string) error {
 	if writeErr != nil {
 		return fmt.Errorf("failed to write private HTTP log: %w", writeErr)
 	}
-	return closeErr
+	if closeErr != nil {
+		return fmt.Errorf("close private HTTP log: %w", closeErr)
+	}
+	return nil
 }
 
 // LogRequest writes safe request diagnostics to a private file.

@@ -667,7 +667,7 @@ func (t *loggingTransport) logRequest(id string, req *http.Request) {
 
 	// If detailed logging is enabled, try to get more information
 	if t.LogHeaders || t.LogBody {
-		dumpBody := t.LogBody && !(t.LogToFile && t.FileLogger != nil)
+		dumpBody := t.LogBody && (!t.LogToFile || t.FileLogger == nil)
 		reqDump, err := httputil.DumpRequestOut(req, dumpBody)
 		if err != nil {
 			// If dump fails, log basic info with error
@@ -756,7 +756,7 @@ func (t *loggingTransport) logResponse(id, url string, resp *http.Response, dura
 		var err error
 		var bodyBytes []byte
 
-		if t.LogBody && resp.Body != nil && !(t.LogToFile && t.FileLogger != nil) {
+		if t.LogBody && resp.Body != nil && (!t.LogToFile || t.FileLogger == nil) {
 			// Skip body logging for compressed or binary responses — raw bytes
 			// produce garbled output that floods structured log systems.
 			if reason := shouldOmitResponseBody(resp); reason != "" {
@@ -793,7 +793,7 @@ func (t *loggingTransport) logResponse(id, url string, resp *http.Response, dura
 		} else {
 			// If we don't need to log the body or there is no body,
 			// we can use httputil.DumpResponse
-			dumpBody := t.LogBody && !(t.LogToFile && t.FileLogger != nil)
+			dumpBody := t.LogBody && (!t.LogToFile || t.FileLogger == nil)
 			respDump, err = httputil.DumpResponse(resp, dumpBody)
 		}
 
