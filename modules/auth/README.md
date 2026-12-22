@@ -324,3 +324,16 @@ See the `examples/` directory for complete usage examples including:
 ## License
 
 This module is part of the Modular framework and is licensed under the same terms.
+
+### Custom session stores and refresh
+
+The built-in memory store validates and refreshes sessions atomically. Custom
+session stores (including externally shared Redis or database implementations)
+must implement the optional `AtomicSessionStore` interface to support
+`RefreshSession`. Existing `SessionStore` implementations retain create,
+read and delete support; refresh now returns
+`ErrSessionRefreshRequiresAtomicStore` instead of risking revival of a
+concurrently revoked or expired session. Implement both atomic methods using
+a store transaction or equivalent conditional update, and perform expiration
+cleanup atomically. Access still rejects expired/inactive legacy records; use
+the store's cleanup mechanism to remove stale records safely.

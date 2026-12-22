@@ -2,6 +2,8 @@ package auth
 
 import (
 	"context"
+	"errors"
+	"maps"
 	"sync"
 	"time"
 )
@@ -116,7 +118,7 @@ func (s *MemorySessionStore) Store(ctx context.Context, session *Session) error 
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
 
-	s.sessions[session.ID] = session
+	s.sessions[session.ID] = cloneSession(session)
 	return nil
 }
 
@@ -130,7 +132,7 @@ func (s *MemorySessionStore) Get(ctx context.Context, sessionID string) (*Sessio
 		return nil, ErrSessionNotFound
 	}
 
-	return session, nil
+	return cloneSession(session), nil
 }
 
 // Delete removes a session
@@ -149,10 +151,66 @@ func (s *MemorySessionStore) Cleanup(ctx context.Context) error {
 
 	now := time.Now()
 	for id, session := range s.sessions {
-		if now.After(session.ExpiresAt) || !session.Active {
+		if !session.ExpiresAt.After(now) || !session.Active {
 			delete(s.sessions, id)
 		}
 	}
 
 	return nil
+}
+
+func cloneSession(session *Session) *Session {
+	if session == nil {
+		return nil
+	}
+	copy := *session
+	copy.Metadata = maps.Clone(session.Metadata)
+	return &copy
+}
+
+// sessionStateError is shared by access and refresh, including exact expiry.
+func sessionStateError(session *Session, now time.Time) error {
+	if session == nil {
+		return ErrSessionNotFound
+	}
+	if !session.ExpiresAt.After(now) {
+		return ErrSessionExpired
+	}
+	if !session.Active {
+		return ErrSessionNotFound
+	}
+	return nil
+}
+
+// AccessActiveSession checks and removes expired records under the store lock.
+func (s *MemorySessionStore) AccessActiveSession(_ context.Context, id string) (*Session, error) {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	session := s.sessions[id]
+	if err := sessionStateError(session, time.Now()); err != nil {
+		if errors.Is(err, ErrSessionExpired) {
+			delete(s.sessions, id)
+		}
+		return cloneSession(session), err
+	}
+	return cloneSession(session), nil
+}
+
+// RefreshActiveSession validates and updates under the same store lock, so
+// concurrent delete or expiry cleanup cannot be undone by a stale write.
+func (s *MemorySessionStore) RefreshActiveSession(_ context.Context, id string, maxAge time.Duration) (*Session, error) {
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	session := s.sessions[id]
+	now := time.Now()
+	if err := sessionStateError(session, now); err != nil {
+		if errors.Is(err, ErrSessionExpired) {
+			delete(s.sessions, id)
+		}
+		return nil, err
+	}
+	next := cloneSession(session)
+	next.ExpiresAt = now.Add(maxAge)
+	s.sessions[id] = next
+	return cloneSession(next), nil
 }
