@@ -96,7 +96,7 @@ func (j *JSONFeeder) SetVerboseDebug(enabled bool, logger interface{ Debug(msg s
 // Feed reads the JSON file and populates the provided structure
 func (j *JSONFeeder) Feed(structure interface{}) error {
 	if j.verboseDebug && j.logger != nil {
-		j.logger.Debug("JSONFeeder: Starting feed process", "filePath", j.Path, "structureType", reflect.TypeOf(structure))
+		j.logger.Debug("JSONFeeder: Starting feed process", "filePathPresent", j.Path != "", "structureType", reflect.TypeOf(structure))
 	}
 
 	// Always use custom parsing logic for consistency
@@ -104,9 +104,9 @@ func (j *JSONFeeder) Feed(structure interface{}) error {
 
 	if j.verboseDebug && j.logger != nil {
 		if err != nil {
-			j.logger.Debug("JSONFeeder: Feed completed with error", "filePath", j.Path, "error", err)
+			j.logger.Debug("JSONFeeder: Feed completed with error", "filePathPresent", j.Path != "", "errorType", fmt.Sprintf("%T", err))
 		} else {
-			j.logger.Debug("JSONFeeder: Feed completed successfully", "filePath", j.Path)
+			j.logger.Debug("JSONFeeder: Feed completed successfully", "filePathPresent", j.Path != "")
 		}
 	}
 	if err != nil {
@@ -118,16 +118,16 @@ func (j *JSONFeeder) Feed(structure interface{}) error {
 // FeedKey reads a JSON file and extracts a specific key
 func (j *JSONFeeder) FeedKey(key string, target interface{}) error {
 	if j.verboseDebug && j.logger != nil {
-		j.logger.Debug("JSONFeeder: Starting FeedKey process", "filePath", j.Path, "key", key, "targetType", reflect.TypeOf(target))
+		j.logger.Debug("JSONFeeder: Starting FeedKey process", "filePathPresent", j.Path != "", "keyPresent", key != "", "targetType", reflect.TypeOf(target))
 	}
 
 	err := feedKey(j, key, target, json.Marshal, json.Unmarshal, "JSON file")
 
 	if j.verboseDebug && j.logger != nil {
 		if err != nil {
-			j.logger.Debug("JSONFeeder: FeedKey completed with error", "filePath", j.Path, "key", key, "error", err)
+			j.logger.Debug("JSONFeeder: FeedKey completed with error", "filePathPresent", j.Path != "", "keyPresent", key != "", "errorType", fmt.Sprintf("%T", err))
 		} else {
-			j.logger.Debug("JSONFeeder: FeedKey completed successfully", "filePath", j.Path, "key", key)
+			j.logger.Debug("JSONFeeder: FeedKey completed successfully", "filePathPresent", j.Path != "", "keyPresent", key != "")
 		}
 	}
 	return err
@@ -206,6 +206,9 @@ func (j *JSONFeeder) processStructFields(rv reflect.Value, jsonData map[string]i
 
 		// Check if this key exists in the JSON data
 		if value, exists := jsonData[jsonKey]; exists {
+			if j.verboseDebug && j.logger != nil {
+				j.logger.Debug("JSONFeeder: Setting field", "fieldName", fieldType.Name, "fieldType", fieldType.Type)
+			}
 			if err := j.processField(field, fieldType, value, fieldPath); err != nil {
 				return err
 			}
@@ -549,7 +552,7 @@ func (j *JSONFeeder) setMapFromJSON(field reflect.Value, jsonData map[string]int
 				newMap.SetMapIndex(keyValue, structValue)
 			} else {
 				if j.verboseDebug && j.logger != nil {
-					j.logger.Debug("JSONFeeder: Map entry is not a map", "key", key, "valueType", reflect.TypeOf(value))
+					j.logger.Debug("JSONFeeder: Map entry is not a map", "keyPresent", key != "", "valueType", reflect.TypeOf(value))
 				}
 			}
 		}
@@ -563,7 +566,7 @@ func (j *JSONFeeder) setMapFromJSON(field reflect.Value, jsonData map[string]int
 					keyValue := reflect.ValueOf(key)
 					newMap.SetMapIndex(keyValue, reflect.Zero(valueType)) // Set to nil pointer
 					if j.verboseDebug && j.logger != nil {
-						j.logger.Debug("JSONFeeder: Set nil pointer for null JSON value", "key", key)
+						j.logger.Debug("JSONFeeder: Set nil pointer for null JSON value", "keyPresent", key != "")
 					}
 				} else if valueMap, ok := value.(map[string]interface{}); ok {
 					// Create a new instance of the struct type
@@ -581,11 +584,11 @@ func (j *JSONFeeder) setMapFromJSON(field reflect.Value, jsonData map[string]int
 					newMap.SetMapIndex(keyValue, ptrValue)
 
 					if j.verboseDebug && j.logger != nil {
-						j.logger.Debug("JSONFeeder: Successfully processed pointer to struct map entry", "key", key, "structType", elemType)
+						j.logger.Debug("JSONFeeder: Successfully processed pointer to struct map entry", "keyPresent", key != "", "structType", elemType)
 					}
 				} else {
 					if j.verboseDebug && j.logger != nil {
-						j.logger.Debug("JSONFeeder: Map entry is not a map", "key", key, "valueType", reflect.TypeOf(value))
+						j.logger.Debug("JSONFeeder: Map entry is not a map", "keyPresent", key != "", "valueType", reflect.TypeOf(value))
 					}
 				}
 			}
@@ -609,7 +612,7 @@ func (j *JSONFeeder) setMapFromJSON(field reflect.Value, jsonData map[string]int
 						newMap.SetMapIndex(keyValue, ptrValue)
 					} else {
 						if j.verboseDebug && j.logger != nil {
-							j.logger.Debug("JSONFeeder: Cannot convert map value for pointer type", "key", key, "valueType", valueReflect.Type(), "targetType", elemType)
+							j.logger.Debug("JSONFeeder: Cannot convert map value for pointer type", "keyPresent", key != "", "valueType", valueReflect.Type(), "targetType", elemType)
 						}
 					}
 				}
@@ -630,7 +633,7 @@ func (j *JSONFeeder) setMapFromJSON(field reflect.Value, jsonData map[string]int
 				newMap.SetMapIndex(keyValue, convertedValue)
 			} else {
 				if j.verboseDebug && j.logger != nil {
-					j.logger.Debug("JSONFeeder: Cannot convert map value", "key", key, "valueType", valueReflect.Type(), "targetType", valueType)
+					j.logger.Debug("JSONFeeder: Cannot convert map value", "keyPresent", key != "", "valueType", valueReflect.Type(), "targetType", valueType)
 				}
 			}
 		}
@@ -645,7 +648,7 @@ func (j *JSONFeeder) setMapFromJSON(field reflect.Value, jsonData map[string]int
 				newMap.SetMapIndex(keyValue, convertedValue)
 			} else {
 				if j.verboseDebug && j.logger != nil {
-					j.logger.Debug("JSONFeeder: Cannot convert map value", "key", key, "valueType", valueReflect.Type(), "targetType", valueType)
+					j.logger.Debug("JSONFeeder: Cannot convert map value", "keyPresent", key != "", "valueType", valueReflect.Type(), "targetType", valueType)
 				}
 			}
 		}

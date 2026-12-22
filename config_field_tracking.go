@@ -24,7 +24,7 @@ type FieldPopulation struct {
 	FeederType  string   // Type of feeder that populated it
 	SourceType  string   // Type of source (env, yaml, etc.)
 	SourceKey   string   // Source key that was used (e.g., "DB_PRIMARY_DSN")
-	Value       any      // Value that was set
+	Value       any      // Value that was set; may be sensitive and must not be logged
 	InstanceKey string   // Instance key for instance-aware fields
 	SearchKeys  []string // All keys that were searched for this field
 	FoundKey    string   // The key that was actually found
@@ -58,16 +58,16 @@ func (t *DefaultFieldTracker) RecordFieldPopulation(fp FieldPopulation) {
 	t.mu.Unlock()
 	if logger != nil {
 		logger.Debug("Field populated",
-			"fieldPath", fp.FieldPath,
-			"fieldName", fp.FieldName,
+			"pathPresent", fp.FieldPath != "",
+			"fieldNamePresent", fp.FieldName != "",
 			"fieldType", fp.FieldType,
 			"feederType", fp.FeederType,
 			"sourceType", fp.SourceType,
-			"sourceKey", fp.SourceKey,
-			"value", fp.Value,
-			"instanceKey", fp.InstanceKey,
-			"searchKeys", strings.Join(fp.SearchKeys, ", "),
-			"foundKey", fp.FoundKey,
+			"sourceKeyPresent", fp.SourceKey != "",
+			"valuePresent", fp.Value != nil,
+			"instancePresent", fp.InstanceKey != "",
+			"searchKeyCount", len(fp.SearchKeys),
+			"foundKeyPresent", fp.FoundKey != "",
 		)
 	}
 }
@@ -168,7 +168,7 @@ func NewStructStateDiffer(tracker FieldTracker, logger Logger) *StructStateDiffe
 func (d *StructStateDiffer) CaptureBeforeState(structure any, prefix string) {
 	d.captureState(structure, prefix, d.beforeState)
 	if d.logger != nil {
-		d.logger.Debug("Captured before state", "prefix", prefix, "fieldCount", len(d.beforeState))
+		d.logger.Debug("Captured before state", "prefixPresent", prefix != "", "fieldCount", len(d.beforeState))
 	}
 }
 
@@ -176,7 +176,7 @@ func (d *StructStateDiffer) CaptureBeforeState(structure any, prefix string) {
 func (d *StructStateDiffer) CaptureAfterStateAndDiff(structure any, prefix string, feederType, sourceType string) {
 	d.captureState(structure, prefix, d.afterState)
 	if d.logger != nil {
-		d.logger.Debug("Captured after state", "prefix", prefix, "fieldCount", len(d.afterState))
+		d.logger.Debug("Captured after state", "prefixPresent", prefix != "", "fieldCount", len(d.afterState))
 	}
 
 	// Compute and record differences
@@ -283,15 +283,14 @@ func (d *StructStateDiffer) computeAndRecordDiffs(feederType, sourceType, instan
 
 			if d.logger != nil {
 				d.logger.Debug("Detected field change via diff",
-					"fieldPath", fieldPath,
-					"fieldName", fieldName,
+					"pathPresent", fieldPath != "",
+					"fieldNamePresent", fieldName != "",
 					"fieldType", fieldTypeStr,
 					"feederType", feederType,
 					"sourceType", sourceType,
-					"value", afterValue,
-					"instanceKey", instanceKey,
+					"valuePresent", afterValue != nil,
+					"instancePresent", instanceKey != "",
 					"existed", existed,
-					"beforeValue", beforeValue,
 				)
 			}
 		}

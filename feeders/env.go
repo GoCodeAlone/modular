@@ -64,7 +64,7 @@ func (f *EnvFeeder) Feed(structure interface{}) error {
 // FeedWithModuleContext implements module-aware feeding that searches for module-prefixed environment variables
 func (f *EnvFeeder) FeedWithModuleContext(structure interface{}, moduleName string) error {
 	if f.verboseDebug && f.logger != nil {
-		f.logger.Debug("EnvFeeder: Starting feed process", "structureType", reflect.TypeOf(structure), "moduleName", moduleName)
+		f.logger.Debug("EnvFeeder: Starting feed process", "structureType", reflect.TypeOf(structure), "modulePresent", moduleName != "")
 	}
 
 	inputType := reflect.TypeOf(structure)
@@ -97,7 +97,7 @@ func (f *EnvFeeder) FeedWithModuleContext(structure interface{}, moduleName stri
 
 	if f.verboseDebug && f.logger != nil {
 		if err != nil {
-			f.logger.Debug("EnvFeeder: Feed completed with error", "error", err)
+			f.logger.Debug("EnvFeeder: Feed completed with error", "errorType", fmt.Sprintf("%T", err))
 		} else {
 			f.logger.Debug("EnvFeeder: Feed completed successfully")
 		}
@@ -111,7 +111,7 @@ func (f *EnvFeeder) processStructFieldsWithModule(rv reflect.Value, prefix, pare
 	structType := rv.Type()
 
 	if f.verboseDebug && f.logger != nil {
-		f.logger.Debug("EnvFeeder: Processing struct", "structType", structType, "numFields", rv.NumField(), "prefix", prefix, "parentPath", parentPath, "moduleName", moduleName)
+		f.logger.Debug("EnvFeeder: Processing struct", "structType", structType, "numFields", rv.NumField(), "prefixPresent", prefix != "", "parentPathPresent", parentPath != "", "modulePresent", moduleName != "")
 	}
 
 	for i := 0; i < rv.NumField(); i++ {
@@ -125,12 +125,12 @@ func (f *EnvFeeder) processStructFieldsWithModule(rv reflect.Value, prefix, pare
 		}
 
 		if f.verboseDebug && f.logger != nil {
-			f.logger.Debug("EnvFeeder: Processing field", "fieldName", fieldType.Name, "fieldType", fieldType.Type, "fieldKind", field.Kind(), "fieldPath", fieldPath)
+			f.logger.Debug("EnvFeeder: Processing field", "fieldName", fieldType.Name, "fieldType", fieldType.Type, "fieldKind", field.Kind(), "pathPresent", fieldPath != "")
 		}
 
 		if err := f.processFieldWithModule(field, &fieldType, prefix, fieldPath, moduleName); err != nil {
 			if f.verboseDebug && f.logger != nil {
-				f.logger.Debug("EnvFeeder: Field processing failed", "fieldName", fieldType.Name, "error", err)
+				f.logger.Debug("EnvFeeder: Field processing failed", "fieldName", fieldType.Name, "errorType", fmt.Sprintf("%T", err))
 			}
 			return fmt.Errorf("error in field '%s': %w", fieldType.Name, err)
 		}
@@ -148,24 +148,24 @@ func (f *EnvFeeder) processFieldWithModule(field reflect.Value, fieldType *refle
 	switch field.Kind() {
 	case reflect.Struct:
 		if f.verboseDebug && f.logger != nil {
-			f.logger.Debug("EnvFeeder: Processing nested struct", "fieldName", fieldType.Name, "structType", field.Type(), "fieldPath", fieldPath)
+			f.logger.Debug("EnvFeeder: Processing nested struct", "fieldName", fieldType.Name, "structType", field.Type(), "pathPresent", fieldPath != "")
 		}
 		return f.processStructFieldsWithModule(field, prefix, fieldPath, moduleName)
 	case reflect.Pointer:
 		if !field.IsZero() && field.Elem().Kind() == reflect.Struct {
 			if f.verboseDebug && f.logger != nil {
-				f.logger.Debug("EnvFeeder: Processing nested struct pointer", "fieldName", fieldType.Name, "structType", field.Elem().Type(), "fieldPath", fieldPath)
+				f.logger.Debug("EnvFeeder: Processing nested struct pointer", "fieldName", fieldType.Name, "structType", field.Elem().Type(), "pathPresent", fieldPath != "")
 			}
 			return f.processStructFieldsWithModule(field.Elem(), prefix, fieldPath, moduleName)
 		} else {
 			// Handle pointers to primitive types or nil pointers with env tags
 			if envTag, exists := fieldType.Tag.Lookup("env"); exists {
 				if f.verboseDebug && f.logger != nil {
-					f.logger.Debug("EnvFeeder: Found env tag for pointer field", "fieldName", fieldType.Name, "envTag", envTag, "fieldPath", fieldPath)
+					f.logger.Debug("EnvFeeder: Found env tag for pointer field", "fieldName", fieldType.Name, "envTag", envTag, "pathPresent", fieldPath != "")
 				}
 				return f.setPointerFieldFromEnvWithModule(field, envTag, prefix, fieldType.Name, fieldPath, moduleName)
 			} else if f.verboseDebug && f.logger != nil {
-				f.logger.Debug("EnvFeeder: No env tag found for pointer field", "fieldName", fieldType.Name, "fieldPath", fieldPath)
+				f.logger.Debug("EnvFeeder: No env tag found for pointer field", "fieldName", fieldType.Name, "pathPresent", fieldPath != "")
 			}
 		}
 	case reflect.Invalid, reflect.Bool, reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
@@ -175,11 +175,11 @@ func (f *EnvFeeder) processFieldWithModule(field reflect.Value, fieldType *refle
 		// Check for env tag for primitive types and other non-struct types
 		if envTag, exists := fieldType.Tag.Lookup("env"); exists {
 			if f.verboseDebug && f.logger != nil {
-				f.logger.Debug("EnvFeeder: Found env tag", "fieldName", fieldType.Name, "envTag", envTag, "fieldPath", fieldPath)
+				f.logger.Debug("EnvFeeder: Found env tag", "fieldName", fieldType.Name, "envTag", envTag, "pathPresent", fieldPath != "")
 			}
 			return f.setFieldFromEnvWithModule(field, envTag, prefix, fieldType.Name, fieldPath, moduleName)
 		} else if f.verboseDebug && f.logger != nil {
-			f.logger.Debug("EnvFeeder: No env tag found", "fieldName", fieldType.Name, "fieldPath", fieldPath)
+			f.logger.Debug("EnvFeeder: No env tag found", "fieldName", fieldType.Name, "pathPresent", fieldPath != "")
 		}
 	}
 
@@ -198,7 +198,7 @@ func (f *EnvFeeder) setFieldFromEnvWithModule(field reflect.Value, envTag, prefi
 	searchKeys := f.buildSearchKeys(envName, moduleName)
 
 	if f.verboseDebug && f.logger != nil {
-		f.logger.Debug("EnvFeeder: Looking up environment variable", "fieldName", fieldName, "envTag", envTag, "prefix", prefix, "fieldPath", fieldPath, "moduleName", moduleName, "searchKeys", searchKeys)
+		f.logger.Debug("EnvFeeder: Looking up environment variable", "fieldName", fieldName, "envTag", envTag, "prefixPresent", prefix != "", "pathPresent", fieldPath != "", "modulePresent", moduleName != "", "searchKeyCount", len(searchKeys))
 	}
 
 	// Search for environment variables in priority order
@@ -218,13 +218,13 @@ func (f *EnvFeeder) setFieldFromEnvWithModule(field reflect.Value, envTag, prefi
 	if exists && envValue != "" {
 		if f.verboseDebug && f.logger != nil {
 			source := catalog.GetSource(foundKey)
-			f.logger.Debug("EnvFeeder: Environment variable found", "fieldName", fieldName, "foundKey", foundKey, "envValue", envValue, "fieldPath", fieldPath, "source", source)
+			f.logger.Debug("EnvFeeder: Environment variable found", "fieldName", fieldName, "foundKeyPresent", foundKey != "", "pathPresent", fieldPath != "", "sourceKind", configSourceKind(source))
 		}
 
 		err := setFieldValue(field, envValue)
 		if err != nil {
 			if f.verboseDebug && f.logger != nil {
-				f.logger.Debug("EnvFeeder: Failed to set field value", "fieldName", fieldName, "foundKey", foundKey, "envValue", envValue, "error", err, "fieldPath", fieldPath)
+				f.logger.Debug("EnvFeeder: Failed to set field value", "fieldName", fieldName, "foundKeyPresent", foundKey != "", "errorType", fmt.Sprintf("%T", err), "pathPresent", fieldPath != "")
 			}
 			return err
 		}
@@ -244,7 +244,7 @@ func (f *EnvFeeder) setFieldFromEnvWithModule(field reflect.Value, envTag, prefi
 		})
 
 		if f.verboseDebug && f.logger != nil {
-			f.logger.Debug("EnvFeeder: Successfully set field value", "fieldName", fieldName, "foundKey", foundKey, "envValue", envValue, "fieldPath", fieldPath)
+			f.logger.Debug("EnvFeeder: Successfully set field value", "fieldName", fieldName, "foundKeyPresent", foundKey != "", "pathPresent", fieldPath != "")
 		}
 	} else {
 		// Record that we searched but didn't find
@@ -262,7 +262,7 @@ func (f *EnvFeeder) setFieldFromEnvWithModule(field reflect.Value, envTag, prefi
 		})
 
 		if f.verboseDebug && f.logger != nil {
-			f.logger.Debug("EnvFeeder: Environment variable not found or empty", "fieldName", fieldName, "searchKeys", searchKeys, "fieldPath", fieldPath)
+			f.logger.Debug("EnvFeeder: Environment variable not found or empty", "fieldName", fieldName, "searchKeyCount", len(searchKeys), "pathPresent", fieldPath != "")
 		}
 	}
 
@@ -303,7 +303,7 @@ func (f *EnvFeeder) setPointerFieldFromEnvWithModule(field reflect.Value, envTag
 	searchKeys := f.buildSearchKeys(envName, moduleName)
 
 	if f.verboseDebug && f.logger != nil {
-		f.logger.Debug("EnvFeeder: Looking up environment variable for pointer field", "fieldName", fieldName, "envTag", envTag, "prefix", prefix, "fieldPath", fieldPath, "moduleName", moduleName, "searchKeys", searchKeys)
+		f.logger.Debug("EnvFeeder: Looking up environment variable for pointer field", "fieldName", fieldName, "envTag", envTag, "prefixPresent", prefix != "", "pathPresent", fieldPath != "", "modulePresent", moduleName != "", "searchKeyCount", len(searchKeys))
 	}
 
 	// Search for environment variables in priority order
@@ -323,7 +323,7 @@ func (f *EnvFeeder) setPointerFieldFromEnvWithModule(field reflect.Value, envTag
 	if exists && envValue != "" {
 		if f.verboseDebug && f.logger != nil {
 			source := catalog.GetSource(foundKey)
-			f.logger.Debug("EnvFeeder: Environment variable found for pointer field", "fieldName", fieldName, "foundKey", foundKey, "envValue", envValue, "fieldPath", fieldPath, "source", source)
+			f.logger.Debug("EnvFeeder: Environment variable found for pointer field", "fieldName", fieldName, "foundKeyPresent", foundKey != "", "pathPresent", fieldPath != "", "sourceKind", configSourceKind(source))
 		}
 
 		// Get the type that the pointer points to
@@ -336,7 +336,7 @@ func (f *EnvFeeder) setPointerFieldFromEnvWithModule(field reflect.Value, envTag
 		err := setFieldValue(newValue.Elem(), envValue)
 		if err != nil {
 			if f.verboseDebug && f.logger != nil {
-				f.logger.Debug("EnvFeeder: Failed to set pointer field value", "fieldName", fieldName, "foundKey", foundKey, "envValue", envValue, "error", err, "fieldPath", fieldPath)
+				f.logger.Debug("EnvFeeder: Failed to set pointer field value", "fieldName", fieldName, "foundKeyPresent", foundKey != "", "errorType", fmt.Sprintf("%T", err), "pathPresent", fieldPath != "")
 			}
 			return err
 		}
@@ -359,7 +359,7 @@ func (f *EnvFeeder) setPointerFieldFromEnvWithModule(field reflect.Value, envTag
 		})
 
 		if f.verboseDebug && f.logger != nil {
-			f.logger.Debug("EnvFeeder: Successfully set pointer field", "fieldName", fieldName, "foundKey", foundKey, "fieldPath", fieldPath)
+			f.logger.Debug("EnvFeeder: Successfully set pointer field", "fieldName", fieldName, "foundKeyPresent", foundKey != "", "pathPresent", fieldPath != "")
 		}
 	} else {
 		// Record that we searched but didn't find
@@ -377,7 +377,7 @@ func (f *EnvFeeder) setPointerFieldFromEnvWithModule(field reflect.Value, envTag
 		})
 
 		if f.verboseDebug && f.logger != nil {
-			f.logger.Debug("EnvFeeder: Environment variable not found or empty for pointer field", "fieldName", fieldName, "searchKeys", searchKeys, "fieldPath", fieldPath)
+			f.logger.Debug("EnvFeeder: Environment variable not found or empty for pointer field", "fieldName", fieldName, "searchKeyCount", len(searchKeys), "pathPresent", fieldPath != "")
 		}
 	}
 
