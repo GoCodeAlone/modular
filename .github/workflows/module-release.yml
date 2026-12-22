@@ -383,6 +383,16 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
+      - name: Run selected module tests
+        if: steps.skipcheck.outputs.changed == 'true' && steps.check_module_path.outputs.needs_update != 'true'
+        env:
+          MODULE: ${{ steps.version.outputs.module }}
+        run: |
+          set -euo pipefail
+          [[ "$MODULE" =~ ^[a-z][a-z0-9-]*$ ]]
+          cd "modules/$MODULE"
+          GOWORK=off go test -race -count=1 -timeout=15m ./...
+
       - name: Generate changelog
         if: steps.skipcheck.outputs.changed == 'true' && steps.check_module_path.outputs.needs_update != 'true'
         run: |
@@ -445,24 +455,26 @@ jobs:
         if: steps.skipcheck.outputs.changed == 'true' && steps.check_module_path.outputs.needs_update != 'true'
         id: create_release
         run: |
-          TAG='${{ steps.version.outputs.tag }}'
-          TITLE='${{ steps.version.outputs.module }} ${{ steps.version.outputs.next_version }}'
-          REPO='${{ github.repository }}'
+          set -euo pipefail
+          bash scripts/create-release-tag.sh "$TAG"
 
           gh release create "$TAG" \
+            --verify-tag \
             --title "$TITLE" \
             --notes-file changelog.md \
             --repo "$REPO" \
             --latest=false
           
-          git tag "$TAG"
-          git push origin "$TAG"
 
           # Capture URL for display step
+          bash scripts/create-release-tag.sh "$TAG" verify
           RELEASE_URL=$(gh release view "$TAG" --json url --jq .url)
           echo "html_url=$RELEASE_URL" >> "$GITHUB_OUTPUT"
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.version.outputs.tag }}
+          TITLE: ${{ steps.version.outputs.module }} ${{ steps.version.outputs.next_version }}
+          REPO: ${{ github.repository }}
 
       - name: Announce to Go proxy
         if: steps.skipcheck.outputs.changed == 'true' && steps.check_module_path.outputs.needs_update != 'true'
