@@ -5,10 +5,12 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 	"unicode"
@@ -30,6 +32,7 @@ type Service struct {
 	config        *Config
 	userStore     UserStore
 	sessionStore  SessionStore
+	sessionMu     sync.Mutex // serializes legacy stores within one Service
 	oauth2Configs map[string]*oauth2.Config
 	tokenCounter  int64        // Add counter to ensure unique tokens
 	eventEmitter  EventEmitter // For emitting events
@@ -423,25 +426,16 @@ func (s *Service) CreateSession(userID string, metadata map[string]interface{}) 
 
 // GetSession retrieves a session by ID
 func (s *Service) GetSession(sessionID string) (*Session, error) {
-	session, err := s.sessionStore.Get(context.Background(), sessionID)
+	session, err := s.accessActiveSession(sessionID)
 	if err != nil {
-		return nil, ErrSessionNotFound
-	}
-
-	if time.Now().After(session.ExpiresAt) {
-		_ = s.sessionStore.Delete(context.Background(), sessionID) // Ignore error for expired session cleanup
-
-		// Emit session expired event
-		s.emitEvent(context.Background(), EventTypeSessionExpired, map[string]interface{}{
-			"sessionID": sessionID,
-			"userID":    session.UserID,
-		}, nil)
-
-		return nil, ErrSessionExpired
-	}
-
-	if !session.Active {
-		return nil, ErrSessionNotFound
+		if errors.Is(err, ErrSessionExpired) {
+			var userID string
+			if session != nil {
+				userID = session.UserID
+			}
+			s.emitEvent(context.Background(), EventTypeSessionExpired, map[string]interface{}{"sessionID": sessionID, "userID": userID}, nil)
+		}
+		return nil, err
 	}
 
 	// Emit session accessed event
@@ -455,6 +449,7 @@ func (s *Service) GetSession(sessionID string) (*Session, error) {
 
 // DeleteSession removes a session
 func (s *Service) DeleteSession(sessionID string) error {
+	s.sessionMu.Lock()
 	// Get session first to get userID for event
 	session, err := s.sessionStore.Get(context.Background(), sessionID)
 	var userID string
@@ -463,6 +458,7 @@ func (s *Service) DeleteSession(sessionID string) error {
 	}
 
 	err = s.sessionStore.Delete(context.Background(), sessionID)
+	s.sessionMu.Unlock()
 	if err != nil {
 		return fmt.Errorf("deleting session: %w", err)
 	}
@@ -478,36 +474,56 @@ func (s *Service) DeleteSession(sessionID string) error {
 
 // RefreshSession extends a session's expiration time
 func (s *Service) RefreshSession(sessionID string) (*Session, error) {
+	store, ok := s.sessionStore.(AtomicSessionStore)
+	if !ok {
+		return nil, ErrSessionRefreshRequiresAtomicStore
+	}
+	session, err := store.RefreshActiveSession(context.Background(), sessionID, s.config.Session.GetSessionMaxAge())
+	if err != nil {
+		return nil, err
+	}
+	if err := sessionStateError(session, time.Now()); err != nil {
+		return nil, err
+	}
+	if session.ID != sessionID {
+		return nil, ErrSessionNotFound
+	}
+	return session, nil
+}
+
+// accessActiveSession provides atomic validation for the default store.
+// Legacy stores support reads, creation and deletion; refresh is disabled
+// until the store implements the transactional AtomicSessionStore contract.
+func (s *Service) accessActiveSession(sessionID string) (*Session, error) {
+	if store, ok := s.sessionStore.(AtomicSessionStore); ok {
+		session, err := store.AccessActiveSession(context.Background(), sessionID)
+		if err != nil {
+			return session, err
+		}
+		if err := sessionStateError(session, time.Now()); err != nil {
+			return session, err
+		}
+		if session.ID != sessionID {
+			return nil, ErrSessionNotFound
+		}
+		return session, nil
+	}
+	s.sessionMu.Lock()
+	defer s.sessionMu.Unlock()
+	return s.getActiveLegacySession(sessionID)
+}
+
+// Caller must hold sessionMu.
+func (s *Service) getActiveLegacySession(sessionID string) (*Session, error) {
 	session, err := s.sessionStore.Get(context.Background(), sessionID)
 	if err != nil {
-		return nil, fmt.Errorf("getting session for refresh: %w", err)
+		return nil, ErrSessionNotFound
 	}
-
-	if !session.Active {
-		return nil, ErrSessionExpired
+	if err := sessionStateError(session, time.Now()); err != nil {
+		// Legacy stores cannot atomically delete only the expired version.
+		// Reject access; store-owned Cleanup handles stale rows.
+		return session, err
 	}
-
-	// Capture the original expiration time before modifying
-	originalExpiresAt := session.ExpiresAt
-
-	// Add a small delay to ensure the new expiration time is detectably later
-	time.Sleep(time.Millisecond)
-
-	// Update expiration time to extend the session
-	newExpiresAt := time.Now().Add(s.config.Session.GetSessionMaxAge())
-	session.ExpiresAt = newExpiresAt
-
-	// Ensure the new expiration is actually later than the original
-	if !newExpiresAt.After(originalExpiresAt) {
-		// If for some reason it's not later, add extra time
-		session.ExpiresAt = originalExpiresAt.Add(time.Millisecond)
-	}
-
-	err = s.sessionStore.Store(context.Background(), session)
-	if err != nil {
-		return nil, fmt.Errorf("storing refreshed session: %w", err)
-	}
-
 	return session, nil
 }
 

@@ -46,6 +46,18 @@ type SessionStore interface {
 	Cleanup(ctx context.Context) error // Remove expired sessions
 }
 
+// AtomicSessionStore is an optional extension for session stores shared by
+// multiple services or processes. Implement both operations as transactions
+// that check Active and expiration strictly after the current store time,
+// remove expired rows, and never recreate a row deleted concurrently.
+// AccessActiveSession may return an expired session with ErrSessionExpired
+// for expiration event metadata; callers must never authenticate on error.
+type AtomicSessionStore interface {
+	SessionStore
+	AccessActiveSession(ctx context.Context, sessionID string) (*Session, error)
+	RefreshActiveSession(ctx context.Context, sessionID string, maxAge time.Duration) (*Session, error)
+}
+
 // Middleware defines authentication middleware interface
 type Middleware interface {
 	RequireAuth(next http.Handler) http.Handler
