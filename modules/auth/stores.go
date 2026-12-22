@@ -2,6 +2,7 @@ package auth
 
 import (
 	"context"
+	"errors"
 	"maps"
 	"sync"
 	"time"
@@ -187,7 +188,7 @@ func (s *MemorySessionStore) AccessActiveSession(_ context.Context, id string) (
 	defer s.mutex.Unlock()
 	session := s.sessions[id]
 	if err := sessionStateError(session, time.Now()); err != nil {
-		if err == ErrSessionExpired {
+		if errors.Is(err, ErrSessionExpired) {
 			delete(s.sessions, id)
 		}
 		return cloneSession(session), err
@@ -203,7 +204,7 @@ func (s *MemorySessionStore) RefreshActiveSession(_ context.Context, id string, 
 	session := s.sessions[id]
 	now := time.Now()
 	if err := sessionStateError(session, now); err != nil {
-		if err == ErrSessionExpired {
+		if errors.Is(err, ErrSessionExpired) {
 			delete(s.sessions, id)
 		}
 		return nil, err

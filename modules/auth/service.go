@@ -480,7 +480,7 @@ func (s *Service) RefreshSession(sessionID string) (*Session, error) {
 	}
 	session, err := store.RefreshActiveSession(context.Background(), sessionID, s.config.Session.GetSessionMaxAge())
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("refresh active session: %w", err)
 	}
 	if err := sessionStateError(session, time.Now()); err != nil {
 		return nil, err
@@ -498,7 +498,7 @@ func (s *Service) accessActiveSession(sessionID string) (*Session, error) {
 	if store, ok := s.sessionStore.(AtomicSessionStore); ok {
 		session, err := store.AccessActiveSession(context.Background(), sessionID)
 		if err != nil {
-			return session, err
+			return session, fmt.Errorf("access active session: %w", err)
 		}
 		if err := sessionStateError(session, time.Now()); err != nil {
 			return session, err
