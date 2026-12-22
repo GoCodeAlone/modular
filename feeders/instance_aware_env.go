@@ -96,7 +96,7 @@ func (f *InstanceAwareEnvFeeder) Feed(structure interface{}) error {
 
 	if f.verboseDebug && f.logger != nil {
 		if err != nil {
-			f.logger.Debug("InstanceAwareEnvFeeder: Single instance feed completed with error", "error", err)
+			f.logger.Debug("InstanceAwareEnvFeeder: Single instance feed completed with error", "errorType", fmt.Sprintf("%T", err))
 		} else {
 			f.logger.Debug("InstanceAwareEnvFeeder: Single instance feed completed successfully")
 		}
@@ -108,27 +108,27 @@ func (f *InstanceAwareEnvFeeder) Feed(structure interface{}) error {
 // FeedKey implements the ComplexFeeder interface for instance-specific feeding
 func (f *InstanceAwareEnvFeeder) FeedKey(instanceKey string, structure interface{}) error {
 	if f.verboseDebug && f.logger != nil {
-		f.logger.Debug("InstanceAwareEnvFeeder: Starting FeedKey process", "instanceKey", instanceKey, "structureType", reflect.TypeOf(structure))
+		f.logger.Debug("InstanceAwareEnvFeeder: Starting FeedKey process", "instancePresent", instanceKey != "", "structureType", reflect.TypeOf(structure))
 	}
 
 	inputType := reflect.TypeOf(structure)
 	if inputType == nil {
 		if f.verboseDebug && f.logger != nil {
-			f.logger.Debug("InstanceAwareEnvFeeder: Structure type is nil", "instanceKey", instanceKey)
+			f.logger.Debug("InstanceAwareEnvFeeder: Structure type is nil", "instancePresent", instanceKey != "")
 		}
 		return ErrEnvInvalidStructure
 	}
 
 	if inputType.Kind() != reflect.Pointer {
 		if f.verboseDebug && f.logger != nil {
-			f.logger.Debug("InstanceAwareEnvFeeder: Structure is not a pointer", "instanceKey", instanceKey, "kind", inputType.Kind())
+			f.logger.Debug("InstanceAwareEnvFeeder: Structure is not a pointer", "instancePresent", instanceKey != "", "kind", inputType.Kind())
 		}
 		return ErrEnvInvalidStructure
 	}
 
 	if inputType.Elem().Kind() != reflect.Struct {
 		if f.verboseDebug && f.logger != nil {
-			f.logger.Debug("InstanceAwareEnvFeeder: Structure element is not a struct", "instanceKey", instanceKey, "elemKind", inputType.Elem().Kind())
+			f.logger.Debug("InstanceAwareEnvFeeder: Structure element is not a struct", "instancePresent", instanceKey != "", "elemKind", inputType.Elem().Kind())
 		}
 		return ErrEnvInvalidStructure
 	}
@@ -138,19 +138,19 @@ func (f *InstanceAwareEnvFeeder) FeedKey(instanceKey string, structure interface
 	if f.prefixFunc != nil {
 		prefix = f.prefixFunc(instanceKey)
 		if f.verboseDebug && f.logger != nil {
-			f.logger.Debug("InstanceAwareEnvFeeder: Generated prefix for instance", "instanceKey", instanceKey, "prefix", prefix)
+			f.logger.Debug("InstanceAwareEnvFeeder: Generated prefix for instance", "instancePresent", instanceKey != "", "prefixPresent", prefix != "")
 		}
 	} else if f.verboseDebug && f.logger != nil {
-		f.logger.Debug("InstanceAwareEnvFeeder: No prefix function configured, using empty prefix", "instanceKey", instanceKey)
+		f.logger.Debug("InstanceAwareEnvFeeder: No prefix function configured, using empty prefix", "instancePresent", instanceKey != "")
 	}
 
 	err := f.feedStructWithPrefix(reflect.ValueOf(structure).Elem(), prefix, instanceKey)
 
 	if f.verboseDebug && f.logger != nil {
 		if err != nil {
-			f.logger.Debug("InstanceAwareEnvFeeder: FeedKey completed with error", "instanceKey", instanceKey, "prefix", prefix, "error", err)
+			f.logger.Debug("InstanceAwareEnvFeeder: FeedKey completed with error", "instancePresent", instanceKey != "", "prefixPresent", prefix != "", "errorType", fmt.Sprintf("%T", err))
 		} else {
-			f.logger.Debug("InstanceAwareEnvFeeder: FeedKey completed successfully", "instanceKey", instanceKey, "prefix", prefix)
+			f.logger.Debug("InstanceAwareEnvFeeder: FeedKey completed successfully", "instancePresent", instanceKey != "", "prefixPresent", prefix != "")
 		}
 	}
 
@@ -181,7 +181,7 @@ func (f *InstanceAwareEnvFeeder) FeedInstances(instances interface{}) error {
 		instance := instancesValue.MapIndex(key)
 
 		if f.verboseDebug && f.logger != nil {
-			f.logger.Debug("InstanceAwareEnvFeeder: Processing instance", "instanceKey", instanceKey, "instanceType", instance.Type())
+			f.logger.Debug("InstanceAwareEnvFeeder: Processing instance", "instancePresent", instanceKey != "", "instanceType", instance.Type())
 		}
 
 		var instancePtr interface{}
@@ -194,7 +194,7 @@ func (f *InstanceAwareEnvFeeder) FeedInstances(instances interface{}) error {
 			needsMapUpdate = false // No need to update map since we're modifying the original pointer
 
 			if f.verboseDebug && f.logger != nil {
-				f.logger.Debug("InstanceAwareEnvFeeder: Instance is already a pointer", "instanceKey", instanceKey)
+				f.logger.Debug("InstanceAwareEnvFeeder: Instance is already a pointer", "instancePresent", instanceKey != "")
 			}
 		} else {
 			// Map values are structs - create pointers to them for modification
@@ -204,14 +204,14 @@ func (f *InstanceAwareEnvFeeder) FeedInstances(instances interface{}) error {
 			needsMapUpdate = true // Need to update map with modified value
 
 			if f.verboseDebug && f.logger != nil {
-				f.logger.Debug("InstanceAwareEnvFeeder: Created pointer to struct", "instanceKey", instanceKey)
+				f.logger.Debug("InstanceAwareEnvFeeder: Created pointer to struct", "instancePresent", instanceKey != "")
 			}
 		}
 
 		// Feed this instance with its specific prefix
 		if err := f.FeedKey(instanceKey, instancePtr); err != nil {
 			if f.verboseDebug && f.logger != nil {
-				f.logger.Debug("InstanceAwareEnvFeeder: Failed to feed instance", "instanceKey", instanceKey, "error", err)
+				f.logger.Debug("InstanceAwareEnvFeeder: Failed to feed instance", "instancePresent", instanceKey != "", "errorType", fmt.Sprintf("%T", err))
 			}
 			return fmt.Errorf("failed to feed instance '%s': %w", instanceKey, err)
 		}
@@ -222,7 +222,7 @@ func (f *InstanceAwareEnvFeeder) FeedInstances(instances interface{}) error {
 		}
 
 		if f.verboseDebug && f.logger != nil {
-			f.logger.Debug("InstanceAwareEnvFeeder: Successfully fed instance", "instanceKey", instanceKey, "needsMapUpdate", needsMapUpdate)
+			f.logger.Debug("InstanceAwareEnvFeeder: Successfully fed instance", "instancePresent", instanceKey != "", "needsMapUpdate", needsMapUpdate)
 		}
 	}
 
@@ -236,7 +236,7 @@ func (f *InstanceAwareEnvFeeder) FeedInstances(instances interface{}) error {
 // feedStructWithPrefix feeds a struct with environment variables using the specified prefix
 func (f *InstanceAwareEnvFeeder) feedStructWithPrefix(rv reflect.Value, prefix, instanceKey string) error {
 	if f.verboseDebug && f.logger != nil {
-		f.logger.Debug("InstanceAwareEnvFeeder: Starting feedStructWithPrefix", "structType", rv.Type(), "prefix", prefix, "instanceKey", instanceKey)
+		f.logger.Debug("InstanceAwareEnvFeeder: Starting feedStructWithPrefix", "structType", rv.Type(), "prefixPresent", prefix != "", "instancePresent", instanceKey != "")
 	}
 	return f.processStructFieldsWithPrefix(rv, prefix, "", instanceKey)
 }
@@ -244,7 +244,7 @@ func (f *InstanceAwareEnvFeeder) feedStructWithPrefix(rv reflect.Value, prefix, 
 // processStructFieldsWithPrefix iterates through struct fields with prefix
 func (f *InstanceAwareEnvFeeder) processStructFieldsWithPrefix(rv reflect.Value, prefix, parentPath, instanceKey string) error {
 	if f.verboseDebug && f.logger != nil {
-		f.logger.Debug("InstanceAwareEnvFeeder: Processing struct fields", "structType", rv.Type(), "numFields", rv.NumField(), "prefix", prefix, "parentPath", parentPath, "instanceKey", instanceKey)
+		f.logger.Debug("InstanceAwareEnvFeeder: Processing struct fields", "structType", rv.Type(), "numFields", rv.NumField(), "prefixPresent", prefix != "", "parentPathPresent", parentPath != "", "instancePresent", instanceKey != "")
 	}
 
 	for i := 0; i < rv.NumField(); i++ {
@@ -258,18 +258,18 @@ func (f *InstanceAwareEnvFeeder) processStructFieldsWithPrefix(rv reflect.Value,
 		}
 
 		if f.verboseDebug && f.logger != nil {
-			f.logger.Debug("InstanceAwareEnvFeeder: Processing field", "fieldName", fieldType.Name, "fieldType", fieldType.Type, "fieldKind", field.Kind(), "prefix", prefix, "fieldPath", fieldPath, "instanceKey", instanceKey)
+			f.logger.Debug("InstanceAwareEnvFeeder: Processing field", "fieldName", fieldType.Name, "fieldType", fieldType.Type, "fieldKind", field.Kind(), "prefixPresent", prefix != "", "pathPresent", fieldPath != "", "instancePresent", instanceKey != "")
 		}
 
 		if err := f.processFieldWithPrefix(field, &fieldType, prefix, fieldPath, instanceKey); err != nil {
 			if f.verboseDebug && f.logger != nil {
-				f.logger.Debug("InstanceAwareEnvFeeder: Field processing failed", "fieldName", fieldType.Name, "prefix", prefix, "error", err)
+				f.logger.Debug("InstanceAwareEnvFeeder: Field processing failed", "fieldName", fieldType.Name, "prefixPresent", prefix != "", "errorType", fmt.Sprintf("%T", err))
 			}
 			return fmt.Errorf("error in field '%s': %w", fieldType.Name, err)
 		}
 
 		if f.verboseDebug && f.logger != nil {
-			f.logger.Debug("InstanceAwareEnvFeeder: Field processing completed", "fieldName", fieldType.Name, "prefix", prefix)
+			f.logger.Debug("InstanceAwareEnvFeeder: Field processing completed", "fieldName", fieldType.Name, "prefixPresent", prefix != "")
 		}
 	}
 	return nil
@@ -281,13 +281,13 @@ func (f *InstanceAwareEnvFeeder) processFieldWithPrefix(field reflect.Value, fie
 	switch field.Kind() {
 	case reflect.Struct:
 		if f.verboseDebug && f.logger != nil {
-			f.logger.Debug("InstanceAwareEnvFeeder: Processing nested struct", "fieldName", fieldType.Name, "structType", field.Type(), "prefix", prefix, "fieldPath", fieldPath, "instanceKey", instanceKey)
+			f.logger.Debug("InstanceAwareEnvFeeder: Processing nested struct", "fieldName", fieldType.Name, "structType", field.Type(), "prefixPresent", prefix != "", "pathPresent", fieldPath != "", "instancePresent", instanceKey != "")
 		}
 		return f.processStructFieldsWithPrefix(field, prefix, fieldPath, instanceKey)
 	case reflect.Pointer:
 		if !field.IsZero() && field.Elem().Kind() == reflect.Struct {
 			if f.verboseDebug && f.logger != nil {
-				f.logger.Debug("InstanceAwareEnvFeeder: Processing nested struct pointer", "fieldName", fieldType.Name, "structType", field.Elem().Type(), "prefix", prefix, "fieldPath", fieldPath, "instanceKey", instanceKey)
+				f.logger.Debug("InstanceAwareEnvFeeder: Processing nested struct pointer", "fieldName", fieldType.Name, "structType", field.Elem().Type(), "prefixPresent", prefix != "", "pathPresent", fieldPath != "", "instancePresent", instanceKey != "")
 			}
 			return f.processStructFieldsWithPrefix(field.Elem(), prefix, fieldPath, instanceKey)
 		}
@@ -299,11 +299,11 @@ func (f *InstanceAwareEnvFeeder) processFieldWithPrefix(field reflect.Value, fie
 		// Check for env tag for primitive types and other non-struct types
 		if envTag, exists := fieldType.Tag.Lookup("env"); exists {
 			if f.verboseDebug && f.logger != nil {
-				f.logger.Debug("InstanceAwareEnvFeeder: Found env tag", "fieldName", fieldType.Name, "envTag", envTag, "prefix", prefix, "fieldPath", fieldPath, "instanceKey", instanceKey)
+				f.logger.Debug("InstanceAwareEnvFeeder: Found env tag", "fieldName", fieldType.Name, "envTag", envTag, "prefixPresent", prefix != "", "pathPresent", fieldPath != "", "instancePresent", instanceKey != "")
 			}
 			return f.setFieldFromEnvWithPrefix(field, envTag, prefix, fieldType.Name, fieldPath, instanceKey)
 		} else if f.verboseDebug && f.logger != nil {
-			f.logger.Debug("InstanceAwareEnvFeeder: No env tag found", "fieldName", fieldType.Name, "prefix", prefix, "fieldPath", fieldPath, "instanceKey", instanceKey)
+			f.logger.Debug("InstanceAwareEnvFeeder: No env tag found", "fieldName", fieldType.Name, "prefixPresent", prefix != "", "pathPresent", fieldPath != "", "instancePresent", instanceKey != "")
 		}
 	}
 
@@ -322,7 +322,7 @@ func (f *InstanceAwareEnvFeeder) setFieldFromEnvWithPrefix(field reflect.Value, 
 	searchKeys := []string{envName}
 
 	if f.verboseDebug && f.logger != nil {
-		f.logger.Debug("InstanceAwareEnvFeeder: Looking up environment variable", "envName", envName, "envTag", envTag, "prefix", prefix, "fieldName", fieldName, "fieldPath", fieldPath, "instanceKey", instanceKey)
+		f.logger.Debug("InstanceAwareEnvFeeder: Looking up environment variable", "envNamePresent", envName != "", "envTag", envTag, "prefixPresent", prefix != "", "fieldName", fieldName, "pathPresent", fieldPath != "", "instancePresent", instanceKey != "")
 	}
 
 	// Get and apply environment variable if exists
@@ -331,13 +331,13 @@ func (f *InstanceAwareEnvFeeder) setFieldFromEnvWithPrefix(field reflect.Value, 
 	if exists && envValue != "" {
 		if f.verboseDebug && f.logger != nil {
 			source := catalog.GetSource(envName)
-			f.logger.Debug("InstanceAwareEnvFeeder: Environment variable found", "envName", envName, "envValue", envValue, "fieldPath", fieldPath, "instanceKey", instanceKey, "source", source)
+			f.logger.Debug("InstanceAwareEnvFeeder: Environment variable found", "envNamePresent", envName != "", "pathPresent", fieldPath != "", "instancePresent", instanceKey != "", "sourceKind", configSourceKind(source))
 		}
 
 		err := setFieldValue(field, envValue)
 		if err != nil {
 			if f.verboseDebug && f.logger != nil {
-				f.logger.Debug("InstanceAwareEnvFeeder: Failed to set field value", "envName", envName, "envValue", envValue, "error", err, "fieldPath", fieldPath, "instanceKey", instanceKey)
+				f.logger.Debug("InstanceAwareEnvFeeder: Failed to set field value", "envNamePresent", envName != "", "errorType", fmt.Sprintf("%T", err), "pathPresent", fieldPath != "", "instancePresent", instanceKey != "")
 			}
 			return err
 		}
@@ -357,7 +357,7 @@ func (f *InstanceAwareEnvFeeder) setFieldFromEnvWithPrefix(field reflect.Value, 
 		})
 
 		if f.verboseDebug && f.logger != nil {
-			f.logger.Debug("InstanceAwareEnvFeeder: Successfully set field value", "envName", envName, "envValue", envValue, "fieldPath", fieldPath, "instanceKey", instanceKey)
+			f.logger.Debug("InstanceAwareEnvFeeder: Successfully set field value", "envNamePresent", envName != "", "pathPresent", fieldPath != "", "instancePresent", instanceKey != "")
 		}
 	} else {
 		// Record that we searched but didn't find
@@ -375,7 +375,7 @@ func (f *InstanceAwareEnvFeeder) setFieldFromEnvWithPrefix(field reflect.Value, 
 		})
 
 		if f.verboseDebug && f.logger != nil {
-			f.logger.Debug("InstanceAwareEnvFeeder: Environment variable not found or empty", "envName", envName, "fieldPath", fieldPath, "instanceKey", instanceKey)
+			f.logger.Debug("InstanceAwareEnvFeeder: Environment variable not found or empty", "envNamePresent", envName != "", "pathPresent", fieldPath != "", "instancePresent", instanceKey != "")
 		}
 	}
 
