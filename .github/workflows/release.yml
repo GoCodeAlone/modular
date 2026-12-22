@@ -392,7 +392,6 @@ jobs:
         id: create_release
         run: |
           set -euo pipefail
-          RELEASE_TAG=${{ steps.version.outputs.next_version }}
           # Build core source archive excluding non-library artifacts:
           # - modules/ and examples/ (distributed separately)
           # - go.work / go.work.sum workspace files
@@ -413,13 +412,16 @@ jobs:
             | grep -Ev '\.(out|coverage)$' \
             | grep -Ev '^(CONTRIBUTING\.md|MIGRATION_GUIDE\.md|DOCUMENTATION\.md|CLOUDEVENTS\.md|OBSERVER_PATTERN\.md|API_CONTRACT_MANAGEMENT\.md|CONCURRENCY_GUIDELINES\.md|RECOMMENDED_MODULES\.md)$' \
             | tar -czf "$ARCHIVE" -T -
-          gh release create "$RELEASE_TAG" --title "Modular $RELEASE_TAG" --notes-file changelog.md --repo ${{ github.repository }} "$ARCHIVE" --latest
+          bash scripts/create-release-tag.sh "$RELEASE_TAG"
+          gh release create "$RELEASE_TAG" --verify-tag --title "Modular $RELEASE_TAG" --notes-file changelog.md --repo ${{ github.repository }} "$ARCHIVE" --latest
           # Capture HTML URL (gh release view returns web URL in .url field)
+          bash scripts/create-release-tag.sh "$RELEASE_TAG" verify
           RELEASE_URL=$(gh release view "$RELEASE_TAG" --json url --jq .url)
           echo "html_url=$RELEASE_URL" >> $GITHUB_OUTPUT
           echo "Release created: $RELEASE_URL"
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ steps.version.outputs.next_version }}
 
       - name: Announce to Go proxy
         if: steps.detect.outputs.core_changed == 'true' && steps.check_module_path.outputs.needs_update != 'true'
