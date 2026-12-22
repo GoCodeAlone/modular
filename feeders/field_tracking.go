@@ -10,7 +10,7 @@ type FieldPopulation struct {
 	FeederType  string      // Type of feeder that populated it
 	SourceType  string      // Type of source (env, yaml, etc.)
 	SourceKey   string      // Source key that was used (e.g., "DB_PRIMARY_DSN")
-	Value       interface{} // Value that was set
+	Value       interface{} // Value that was set; may be sensitive and must not be logged
 	InstanceKey string      // Instance key for instance-aware fields
 	SearchKeys  []string    // All keys that were searched for this field
 	FoundKey    string      // The key that was actually found

@@ -140,7 +140,7 @@ func Test_loadAppConfig(t *testing.T) {
 				mockLogger.On("Debug",
 					"Creating new provider with updated config (original was non-pointer)",
 					[]any(nil)).Return()
-				mockLogger.On("Debug", "Creating new provider for section", []any{"section", "section1"}).Return()
+				mockLogger.On("Debug", "Creating new provider for section", []any{"sectionPresent", true}).Return()
 				mockLogger.On("Debug", "Added main config for loading", mock.Anything).Return()
 				mockLogger.On("Debug", "Added section config for loading", mock.Anything).Return()
 				mockLogger.On("Debug", "Updated main config", mock.Anything).Return()

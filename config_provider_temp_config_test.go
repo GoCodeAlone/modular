@@ -209,7 +209,7 @@ func Test_updateSectionConfig(t *testing.T) {
 		tempCfgPtr.(*testSectionCfg).Name = "new"
 
 		mockLogger := new(MockLogger)
-		mockLogger.On("Debug", "Creating new provider for section", []any{"section", "test"}).Return()
+		mockLogger.On("Debug", "Creating new provider for section", []any{"sectionPresent", true}).Return()
 
 		app := &StdApplication{
 			logger:      mockLogger,
