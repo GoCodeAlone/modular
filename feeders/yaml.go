@@ -126,15 +126,15 @@ func (y *YamlFeeder) debugLog(msg string, keysAndValues ...any) {
 
 // Feed reads the YAML file and populates the provided structure
 func (y *YamlFeeder) Feed(structure interface{}) error {
-	y.debugLog("YamlFeeder: Starting feed process", "filePath", y.Path, "structureType", reflect.TypeOf(structure))
+	y.debugLog("YamlFeeder: Starting feed process", "filePathPresent", y.Path != "", "structureType", reflect.TypeOf(structure))
 
 	// Always use custom parsing logic for consistency
 	err := y.feedWithTracking(structure)
 
 	if err != nil {
-		y.debugLog("YamlFeeder: Feed completed with error", "filePath", y.Path, "error", err)
+		y.debugLog("YamlFeeder: Feed completed with error", "filePathPresent", y.Path != "", "errorType", fmt.Sprintf("%T", err))
 	} else {
-		y.debugLog("YamlFeeder: Feed completed successfully", "filePath", y.Path)
+		y.debugLog("YamlFeeder: Feed completed successfully", "filePathPresent", y.Path != "")
 	}
 	if err != nil {
 		return fmt.Errorf("yaml feed error: %w", err)
@@ -144,50 +144,50 @@ func (y *YamlFeeder) Feed(structure interface{}) error {
 
 // FeedKey reads a YAML file and extracts a specific key
 func (y *YamlFeeder) FeedKey(key string, target interface{}) error {
-	y.debugLog("YamlFeeder: Starting FeedKey process", "filePath", y.Path, "key", key, "targetType", reflect.TypeOf(target))
+	y.debugLog("YamlFeeder: Starting FeedKey process", "filePathPresent", y.Path != "", "keyPresent", key != "", "targetType", reflect.TypeOf(target))
 
 	// Create a temporary map to hold all YAML data
 	var allData map[interface{}]interface{}
 
 	// Use the embedded Yaml feeder to read the file
 	if err := y.Feed(&allData); err != nil {
-		y.debugLog("YamlFeeder: Failed to read YAML file", "filePath", y.Path, "error", err)
+		y.debugLog("YamlFeeder: Failed to read YAML file", "filePathPresent", y.Path != "", "errorType", fmt.Sprintf("%T", err))
 		return fmt.Errorf("failed to read YAML: %w", err)
 	}
 
 	// Look for the specific key
 	value, exists := allData[key]
 	if !exists {
-		y.debugLog("YamlFeeder: Key not found in YAML file", "filePath", y.Path, "key", key)
+		y.debugLog("YamlFeeder: Key not found in YAML file", "filePathPresent", y.Path != "", "keyPresent", key != "")
 		return nil
 	}
 
-	y.debugLog("YamlFeeder: Found key in YAML file", "filePath", y.Path, "key", key, "valueType", reflect.TypeOf(value))
+	y.debugLog("YamlFeeder: Found key in YAML file", "filePathPresent", y.Path != "", "keyPresent", key != "", "valueType", reflect.TypeOf(value))
 
 	// Remarshal and unmarshal to handle type conversions
 	valueBytes, err := yaml.Marshal(value)
 	if err != nil {
-		y.debugLog("YamlFeeder: Failed to marshal value", "filePath", y.Path, "key", key, "error", err)
+		y.debugLog("YamlFeeder: Failed to marshal value", "filePathPresent", y.Path != "", "keyPresent", key != "", "errorType", fmt.Sprintf("%T", err))
 		return fmt.Errorf("failed to marshal value: %w", err)
 	}
 
 	if err = yaml.Unmarshal(valueBytes, target); err != nil {
-		y.debugLog("YamlFeeder: Failed to unmarshal value to target", "filePath", y.Path, "key", key, "error", err)
+		y.debugLog("YamlFeeder: Failed to unmarshal value to target", "filePathPresent", y.Path != "", "keyPresent", key != "", "errorType", fmt.Sprintf("%T", err))
 		return fmt.Errorf("failed to unmarshal value to target: %w", err)
 	}
 
-	y.debugLog("YamlFeeder: FeedKey completed successfully", "filePath", y.Path, "key", key)
+	y.debugLog("YamlFeeder: FeedKey completed successfully", "filePathPresent", y.Path != "", "keyPresent", key != "")
 	return nil
 }
 
 // feedWithTracking processes YAML data with field tracking support
 func (y *YamlFeeder) feedWithTracking(structure interface{}) error {
-	y.debugLog("YamlFeeder: Starting feedWithTracking", "filePath", y.Path, "structureType", reflect.TypeOf(structure))
+	y.debugLog("YamlFeeder: Starting feedWithTracking", "filePathPresent", y.Path != "", "structureType", reflect.TypeOf(structure))
 
 	// Read YAML file
 	content, err := os.ReadFile(y.Path)
 	if err != nil {
-		y.debugLog("YamlFeeder: Failed to read YAML file", "filePath", y.Path, "error", err)
+		y.debugLog("YamlFeeder: Failed to read YAML file", "filePathPresent", y.Path != "", "errorType", fmt.Sprintf("%T", err))
 		return fmt.Errorf("failed to read YAML file: %w", err)
 	}
 
@@ -205,7 +205,7 @@ func (y *YamlFeeder) feedWithTracking(structure interface{}) error {
 	// Parse YAML content
 	data := make(map[string]interface{})
 	if err := yaml.Unmarshal(content, &data); err != nil {
-		y.debugLog("YamlFeeder: Failed to parse YAML content", "filePath", y.Path, "error", err)
+		y.debugLog("YamlFeeder: Failed to parse YAML content", "filePathPresent", y.Path != "", "errorType", fmt.Sprintf("%T", err))
 		return fmt.Errorf("failed to parse YAML content: %w", err)
 	}
 
@@ -217,7 +217,7 @@ func (y *YamlFeeder) feedWithTracking(structure interface{}) error {
 func (y *YamlFeeder) processStructFields(rv reflect.Value, data map[string]interface{}, parentPath string) error {
 	structType := rv.Type()
 
-	y.debugLog("YamlFeeder: Processing struct fields", "structType", structType, "numFields", rv.NumField(), "parentPath", parentPath)
+	y.debugLog("YamlFeeder: Processing struct fields", "structType", structType, "numFields", rv.NumField(), "parentPathPresent", parentPath != "")
 
 	for i := 0; i < rv.NumField(); i++ {
 		field := rv.Field(i)
@@ -229,10 +229,10 @@ func (y *YamlFeeder) processStructFields(rv reflect.Value, data map[string]inter
 			fieldPath = parentPath + "." + fieldType.Name
 		}
 
-		y.debugLog("YamlFeeder: Processing field", "fieldName", fieldType.Name, "fieldType", fieldType.Type, "fieldPath", fieldPath)
+		y.debugLog("YamlFeeder: Processing field", "fieldName", fieldType.Name, "fieldType", fieldType.Type, "pathPresent", fieldPath != "")
 
 		if err := y.processField(field, &fieldType, data, fieldPath); err != nil {
-			y.debugLog("YamlFeeder: Field processing failed", "fieldName", fieldType.Name, "error", err)
+			y.debugLog("YamlFeeder: Field processing failed", "fieldName", fieldType.Name, "errorType", fmt.Sprintf("%T", err))
 			return fmt.Errorf("error in field '%s': %w", fieldType.Name, err)
 		}
 	}
@@ -261,7 +261,7 @@ func (y *YamlFeeder) processField(field reflect.Value, fieldType *reflect.Struct
 			return y.setArrayFromYAML(field, fieldName, data, fieldType.Name, fieldPath)
 		}
 	case reflect.Map:
-		y.debugLog("YamlFeeder: Processing map field", "fieldName", fieldType.Name, "fieldPath", fieldPath)
+		y.debugLog("YamlFeeder: Processing map field", "fieldName", fieldType.Name, "pathPresent", fieldPath != "")
 
 		if hasYAMLTag {
 			// Look for map data using the parsed field name
@@ -276,7 +276,7 @@ func (y *YamlFeeder) processField(field reflect.Value, fieldType *reflect.Struct
 			}
 		}
 	case reflect.Struct:
-		y.debugLog("YamlFeeder: Processing nested struct", "fieldName", fieldType.Name, "fieldPath", fieldPath)
+		y.debugLog("YamlFeeder: Processing nested struct", "fieldName", fieldType.Name, "pathPresent", fieldPath != "")
 
 		if hasYAMLTag {
 			// Look for nested data using the parsed field name
@@ -299,17 +299,17 @@ func (y *YamlFeeder) processField(field reflect.Value, fieldType *reflect.Struct
 		reflect.Chan, reflect.Func, reflect.Interface, reflect.String, reflect.UnsafePointer:
 		// Check for yaml tag for primitive types and other non-struct types
 		if hasYAMLTag {
-			y.debugLog("YamlFeeder: Found yaml tag", "fieldName", fieldType.Name, "parsedFieldName", fieldName, "fieldPath", fieldPath)
+			y.debugLog("YamlFeeder: Found yaml tag", "fieldName", fieldType.Name, "parsedFieldName", fieldName, "pathPresent", fieldPath != "")
 			return y.setFieldFromYaml(field, fieldName, data, fieldType.Name, fieldPath)
 		}
-		y.debugLog("YamlFeeder: No yaml tag found", "fieldName", fieldType.Name, "fieldPath", fieldPath)
+		y.debugLog("YamlFeeder: No yaml tag found", "fieldName", fieldType.Name, "pathPresent", fieldPath != "")
 	default:
 		// Check for yaml tag for primitive types and other non-struct types
 		if hasYAMLTag {
-			y.debugLog("YamlFeeder: Found yaml tag", "fieldName", fieldType.Name, "parsedFieldName", fieldName, "fieldPath", fieldPath)
+			y.debugLog("YamlFeeder: Found yaml tag", "fieldName", fieldType.Name, "parsedFieldName", fieldName, "pathPresent", fieldPath != "")
 			return y.setFieldFromYaml(field, fieldName, data, fieldType.Name, fieldPath)
 		}
-		y.debugLog("YamlFeeder: No yaml tag found", "fieldName", fieldType.Name, "fieldPath", fieldPath)
+		y.debugLog("YamlFeeder: No yaml tag found", "fieldName", fieldType.Name, "pathPresent", fieldPath != "")
 	}
 
 	return nil
@@ -564,14 +564,14 @@ func (y *YamlFeeder) setFieldFromYaml(field reflect.Value, yamlTag string, data 
 	if value, exists := data[yamlTag]; exists {
 		foundValue = value
 		foundKey = yamlTag
-		y.debugLog("YamlFeeder: Found YAML value", "fieldName", fieldName, "yamlKey", yamlTag, "value", value, "fieldPath", fieldPath)
+		y.debugLog("YamlFeeder: Found YAML value", "fieldName", fieldName, "yamlKey", yamlTag, "pathPresent", fieldPath != "")
 	}
 
 	if foundValue != nil {
 		// Set the field value
 		err := y.setFieldValue(field, foundValue)
 		if err != nil {
-			y.debugLog("YamlFeeder: Failed to set field value", "fieldName", fieldName, "yamlKey", yamlTag, "value", foundValue, "error", err, "fieldPath", fieldPath)
+			y.debugLog("YamlFeeder: Failed to set field value", "fieldName", fieldName, "yamlKey", yamlTag, "errorType", fmt.Sprintf("%T", err), "pathPresent", fieldPath != "")
 			return err
 		}
 
@@ -589,7 +589,7 @@ func (y *YamlFeeder) setFieldFromYaml(field reflect.Value, yamlTag string, data 
 			FoundKey:    foundKey,
 		})
 
-		y.debugLog("YamlFeeder: Successfully set field value", "fieldName", fieldName, "yamlKey", yamlTag, "value", foundValue, "fieldPath", fieldPath)
+		y.debugLog("YamlFeeder: Successfully set field value", "fieldName", fieldName, "yamlKey", yamlTag, "pathPresent", fieldPath != "")
 	} else {
 		// Record that we searched but didn't find
 		y.ft.Record(FieldPopulation{
@@ -605,7 +605,7 @@ func (y *YamlFeeder) setFieldFromYaml(field reflect.Value, yamlTag string, data 
 			FoundKey:    "",
 		})
 
-		y.debugLog("YamlFeeder: YAML value not found", "fieldName", fieldName, "yamlKey", yamlTag, "fieldPath", fieldPath)
+		y.debugLog("YamlFeeder: YAML value not found", "fieldName", fieldName, "yamlKey", yamlTag, "pathPresent", fieldPath != "")
 	}
 
 	return nil
@@ -644,7 +644,7 @@ func (y *YamlFeeder) setMapFromYaml(field reflect.Value, yamlData map[string]int
 				keyValue := reflect.ValueOf(key)
 				newMap.SetMapIndex(keyValue, structValue)
 			} else {
-				y.debugLog("YamlFeeder: Map entry is not a map", "key", key, "valueType", reflect.TypeOf(value))
+				y.debugLog("YamlFeeder: Map entry is not a map", "keyPresent", key != "", "valueType", reflect.TypeOf(value))
 			}
 		}
 	case reflect.Pointer:
@@ -667,9 +667,9 @@ func (y *YamlFeeder) setMapFromYaml(field reflect.Value, yamlData map[string]int
 					keyValue := reflect.ValueOf(key)
 					newMap.SetMapIndex(keyValue, ptrValue)
 
-					y.debugLog("YamlFeeder: Successfully processed pointer to struct map entry", "key", key, "structType", elemType)
+					y.debugLog("YamlFeeder: Successfully processed pointer to struct map entry", "keyPresent", key != "", "structType", elemType)
 				} else {
-					y.debugLog("YamlFeeder: Map entry is not a map", "key", key, "valueType", reflect.TypeOf(value))
+					y.debugLog("YamlFeeder: Map entry is not a map", "keyPresent", key != "", "valueType", reflect.TypeOf(value))
 				}
 			}
 		} else {
@@ -686,7 +686,7 @@ func (y *YamlFeeder) setMapFromYaml(field reflect.Value, yamlData map[string]int
 					ptrValue.Elem().Set(convertedValue)
 					newMap.SetMapIndex(keyValue, ptrValue)
 				} else {
-					y.debugLog("YamlFeeder: Cannot convert map value for pointer type", "key", key, "valueType", valueReflect.Type(), "targetType", elemType)
+					y.debugLog("YamlFeeder: Cannot convert map value for pointer type", "keyPresent", key != "", "valueType", valueReflect.Type(), "targetType", elemType)
 				}
 			}
 		}
@@ -704,7 +704,7 @@ func (y *YamlFeeder) setMapFromYaml(field reflect.Value, yamlData map[string]int
 				convertedValue := valueReflect.Convert(valueType)
 				newMap.SetMapIndex(keyValue, convertedValue)
 			} else {
-				y.debugLog("YamlFeeder: Cannot convert map value", "key", key, "valueType", valueReflect.Type(), "targetType", valueType)
+				y.debugLog("YamlFeeder: Cannot convert map value", "keyPresent", key != "", "valueType", valueReflect.Type(), "targetType", valueType)
 			}
 		}
 	default:
@@ -717,7 +717,7 @@ func (y *YamlFeeder) setMapFromYaml(field reflect.Value, yamlData map[string]int
 				convertedValue := valueReflect.Convert(valueType)
 				newMap.SetMapIndex(keyValue, convertedValue)
 			} else {
-				y.debugLog("YamlFeeder: Cannot convert map value", "key", key, "valueType", valueReflect.Type(), "targetType", valueType)
+				y.debugLog("YamlFeeder: Cannot convert map value", "keyPresent", key != "", "valueType", valueReflect.Type(), "targetType", valueType)
 			}
 		}
 	}

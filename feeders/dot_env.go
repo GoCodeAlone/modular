@@ -62,14 +62,14 @@ func (f *DotEnvFeeder) SetFieldTracker(tracker FieldTracker) {
 // Feed reads the .env file and populates the provided structure directly
 func (f *DotEnvFeeder) Feed(structure interface{}) error {
 	if f.verboseDebug && f.logger != nil {
-		f.logger.Debug("DotEnvFeeder: Starting feed process", "filePath", f.Path, "structureType", reflect.TypeOf(structure))
+		f.logger.Debug("DotEnvFeeder: Starting feed process", "filePathPresent", f.Path != "", "structureType", reflect.TypeOf(structure))
 	}
 
 	// Parse the .env file into memory first (for tracking purposes)
 	err := f.parseDotEnvFile()
 	if err != nil {
 		if f.verboseDebug && f.logger != nil {
-			f.logger.Debug("DotEnvFeeder: Failed to parse .env file", "filePath", f.Path, "error", err)
+			f.logger.Debug("DotEnvFeeder: Failed to parse .env file", "filePathPresent", f.Path != "", "errorType", fmt.Sprintf("%T", err))
 		}
 		return fmt.Errorf("failed to parse .env file: %w", err)
 	}
@@ -78,7 +78,7 @@ func (f *DotEnvFeeder) Feed(structure interface{}) error {
 	catalog := GetGlobalEnvCatalog()
 	catalogErr := catalog.LoadFromDotEnv(f.Path)
 	if catalogErr != nil && f.verboseDebug && f.logger != nil {
-		f.logger.Debug("DotEnvFeeder: Failed to load into global catalog", "error", catalogErr)
+		f.logger.Debug("DotEnvFeeder: Failed to load into global catalog", "errorType", fmt.Sprintf("%T", catalogErr))
 		// Don't fail the operation if catalog loading fails
 	}
 
@@ -89,7 +89,7 @@ func (f *DotEnvFeeder) Feed(structure interface{}) error {
 // parseDotEnvFile parses the .env file into the envVars map
 func (f *DotEnvFeeder) parseDotEnvFile() error {
 	if f.verboseDebug && f.logger != nil {
-		f.logger.Debug("DotEnvFeeder: Parsing .env file", "filePath", f.Path)
+		f.logger.Debug("DotEnvFeeder: Parsing .env file", "filePathPresent", f.Path != "")
 	}
 
 	// Clear existing parsed values
@@ -98,7 +98,7 @@ func (f *DotEnvFeeder) parseDotEnvFile() error {
 	file, err := os.Open(f.Path)
 	if err != nil {
 		if f.verboseDebug && f.logger != nil {
-			f.logger.Debug("DotEnvFeeder: Failed to open .env file", "filePath", f.Path, "error", err)
+			f.logger.Debug("DotEnvFeeder: Failed to open .env file", "filePathPresent", f.Path != "", "errorType", fmt.Sprintf("%T", err))
 		}
 		return fmt.Errorf("failed to open .env file: %w", err)
 	}
@@ -121,7 +121,7 @@ func (f *DotEnvFeeder) parseDotEnvFile() error {
 		// Parse key=value pairs
 		if err := f.parseEnvLine(line, lineNum); err != nil {
 			if f.verboseDebug && f.logger != nil {
-				f.logger.Debug("DotEnvFeeder: Failed to parse line", "lineNum", lineNum, "line", line, "error", err)
+				f.logger.Debug("DotEnvFeeder: Failed to parse line", "lineNum", lineNum, "errorType", fmt.Sprintf("%T", err))
 			}
 			return fmt.Errorf("failed to parse .env line: %w", err)
 		}
@@ -129,13 +129,13 @@ func (f *DotEnvFeeder) parseDotEnvFile() error {
 
 	if err := scanner.Err(); err != nil {
 		if f.verboseDebug && f.logger != nil {
-			f.logger.Debug("DotEnvFeeder: Scanner error", "error", err)
+			f.logger.Debug("DotEnvFeeder: Scanner error", "errorType", fmt.Sprintf("%T", err))
 		}
 		return fmt.Errorf("scanner error: %w", err)
 	}
 
 	if f.verboseDebug && f.logger != nil {
-		f.logger.Debug("DotEnvFeeder: Successfully parsed .env file", "filePath", f.Path, "linesProcessed", lineNum, "varsFound", len(f.envVars))
+		f.logger.Debug("DotEnvFeeder: Successfully parsed .env file", "filePathPresent", f.Path != "", "linesProcessed", lineNum, "varsFound", len(f.envVars))
 	}
 	return nil
 }
@@ -145,7 +145,7 @@ func (f *DotEnvFeeder) parseEnvLine(line string, lineNum int) error {
 	// Find the first = character
 	idx := strings.Index(line, "=")
 	if idx == -1 {
-		return fmt.Errorf("%w at line %d: %s", ErrDotEnvInvalidLineFormat, lineNum, line)
+		return fmt.Errorf("%w at line %d", ErrDotEnvInvalidLineFormat, lineNum)
 	}
 
 	key := strings.TrimSpace(line[:idx])
@@ -159,7 +159,7 @@ func (f *DotEnvFeeder) parseEnvLine(line string, lineNum int) error {
 	}
 
 	if f.verboseDebug && f.logger != nil {
-		f.logger.Debug("DotEnvFeeder: Parsed variable", "key", key, "value", value, "lineNum", lineNum)
+		f.logger.Debug("DotEnvFeeder: Parsed variable", "keyPresent", key != "", "lineNum", lineNum)
 	}
 
 	// Store the variable in memory (do NOT set in environment)
@@ -218,14 +218,14 @@ func (f *DotEnvFeeder) processStructFieldsFromCatalog(rv reflect.Value, prefix s
 		value, exists := catalog.Get(envKey)
 		if !exists || value == "" {
 			if f.verboseDebug && f.logger != nil {
-				f.logger.Debug("DotEnvFeeder: Environment variable not found", "envKey", envKey, "fieldPath", fieldPath)
+				f.logger.Debug("DotEnvFeeder: Environment variable not found", "envKeyPresent", envKey != "", "pathPresent", fieldPath != "")
 			}
 			continue
 		}
 
 		if f.verboseDebug && f.logger != nil {
 			source := catalog.GetSource(envKey)
-			f.logger.Debug("DotEnvFeeder: Setting field from catalog", "envKey", envKey, "value", value, "fieldPath", fieldPath, "source", source)
+			f.logger.Debug("DotEnvFeeder: Setting field from catalog", "envKeyPresent", envKey != "", "pathPresent", fieldPath != "", "sourceKind", configSourceKind(source))
 		}
 
 		// Set the field value
@@ -241,13 +241,13 @@ func (f *DotEnvFeeder) processStructFieldsFromCatalog(rv reflect.Value, prefix s
 // setFieldValue sets a field value from .env data with type conversion
 func (f *DotEnvFeeder) setFieldValue(field reflect.Value, fieldType reflect.StructField, value, fieldPath, envKey string) error {
 	if f.verboseDebug && f.logger != nil {
-		f.logger.Debug("DotEnvFeeder: Setting field", "fieldPath", fieldPath, "envKey", envKey, "value", value, "fieldType", field.Type())
+		f.logger.Debug("DotEnvFeeder: Setting field", "pathPresent", fieldPath != "", "envKeyPresent", envKey != "", "fieldName", fieldType.Name, "fieldType", field.Type())
 	}
 
 	// Convert the string value to the appropriate type
 	convertedValue, err := f.convertStringToType(value, field.Type())
 	if err != nil {
-		return fmt.Errorf("failed to convert value '%s' for field %s: %w", value, fieldPath, err)
+		return fmt.Errorf("failed to convert value for field %s: %w", fieldPath, err)
 	}
 
 	// Set the field value
@@ -277,25 +277,25 @@ func (f *DotEnvFeeder) convertStringToType(value string, targetType reflect.Type
 	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
 		intVal, err := strconv.ParseInt(value, 10, 64)
 		if err != nil {
-			return nil, fmt.Errorf("cannot convert '%s' to %s: %w", value, targetType.Kind(), err)
+			return nil, fmt.Errorf("cannot convert configuration value to %s: %w", targetType.Kind(), safeConfigConversionCause(err))
 		}
 		return reflect.ValueOf(intVal).Convert(targetType).Interface(), nil
 	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
 		uintVal, err := strconv.ParseUint(value, 10, 64)
 		if err != nil {
-			return nil, fmt.Errorf("cannot convert '%s' to %s: %w", value, targetType.Kind(), err)
+			return nil, fmt.Errorf("cannot convert configuration value to %s: %w", targetType.Kind(), safeConfigConversionCause(err))
 		}
 		return reflect.ValueOf(uintVal).Convert(targetType).Interface(), nil
 	case reflect.Float32, reflect.Float64:
 		floatVal, err := strconv.ParseFloat(value, 64)
 		if err != nil {
-			return nil, fmt.Errorf("cannot convert '%s' to %s: %w", value, targetType.Kind(), err)
+			return nil, fmt.Errorf("cannot convert configuration value to %s: %w", targetType.Kind(), safeConfigConversionCause(err))
 		}
 		return reflect.ValueOf(floatVal).Convert(targetType).Interface(), nil
 	case reflect.Bool:
 		boolVal, err := strconv.ParseBool(value)
 		if err != nil {
-			return nil, fmt.Errorf("cannot convert '%s' to bool: %w", value, err)
+			return nil, fmt.Errorf("cannot convert configuration value to bool: %w", safeConfigConversionCause(err))
 		}
 		return boolVal, nil
 	case reflect.Invalid, reflect.Uintptr, reflect.Complex64, reflect.Complex128,

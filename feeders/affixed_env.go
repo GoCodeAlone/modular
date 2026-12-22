@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"reflect"
+	"strconv"
 	"strings"
 	"time"
 
@@ -74,7 +75,7 @@ func (f *AffixedEnvFeeder) SetFieldTracker(tracker FieldTracker) {
 // Feed reads environment variables and populates the provided structure
 func (f *AffixedEnvFeeder) Feed(structure interface{}) error {
 	if f.verboseDebug && f.logger != nil {
-		f.logger.Debug("AffixedEnvFeeder: Starting feed process", "structureType", reflect.TypeOf(structure), "prefix", f.Prefix, "suffix", f.Suffix)
+		f.logger.Debug("AffixedEnvFeeder: Starting feed process", "structureType", reflect.TypeOf(structure), "prefixPresent", f.Prefix != "", "suffixPresent", f.Suffix != "")
 	}
 
 	inputType := reflect.TypeOf(structure)
@@ -105,7 +106,7 @@ func (f *AffixedEnvFeeder) fillStruct(rv reflect.Value, prefix, suffix string) e
 	suffix = strings.ToUpper(suffix)
 
 	if f.verboseDebug && f.logger != nil {
-		f.logger.Debug("AffixedEnvFeeder: Processing struct with affixes", "prefix", prefix, "suffix", suffix, "structType", rv.Type())
+		f.logger.Debug("AffixedEnvFeeder: Processing struct with affixes", "prefixPresent", prefix != "", "suffixPresent", suffix != "", "structType", rv.Type())
 	}
 
 	return f.processStructFields(rv, prefix, suffix)
@@ -114,7 +115,7 @@ func (f *AffixedEnvFeeder) fillStruct(rv reflect.Value, prefix, suffix string) e
 // processStructFields iterates through struct fields
 func (f *AffixedEnvFeeder) processStructFields(rv reflect.Value, prefix, suffix string) error {
 	if f.verboseDebug && f.logger != nil {
-		f.logger.Debug("AffixedEnvFeeder: Processing struct fields", "numFields", rv.NumField(), "prefix", prefix, "suffix", suffix)
+		f.logger.Debug("AffixedEnvFeeder: Processing struct fields", "numFields", rv.NumField(), "prefixPresent", prefix != "", "suffixPresent", suffix != "")
 	}
 
 	for i := 0; i < rv.NumField(); i++ {
@@ -127,7 +128,7 @@ func (f *AffixedEnvFeeder) processStructFields(rv reflect.Value, prefix, suffix 
 
 		if err := f.processField(field, &fieldType, prefix, suffix); err != nil {
 			if f.verboseDebug && f.logger != nil {
-				f.logger.Debug("AffixedEnvFeeder: Field processing failed", "fieldName", fieldType.Name, "error", err)
+				f.logger.Debug("AffixedEnvFeeder: Field processing failed", "fieldName", fieldType.Name, "errorType", fmt.Sprintf("%T", err))
 			}
 			return fmt.Errorf("error in field '%s': %w", fieldType.Name, err)
 		}
@@ -188,7 +189,7 @@ func (f *AffixedEnvFeeder) setFieldFromEnv(field reflect.Value, fieldType *refle
 	}
 
 	if f.verboseDebug && f.logger != nil {
-		f.logger.Debug("AffixedEnvFeeder: Looking up environment variable", "envName", envName, "envTag", envTag, "prefix", prefix, "suffix", suffix)
+		f.logger.Debug("AffixedEnvFeeder: Looking up environment variable", "envNamePresent", envName != "", "envTag", envTag, "prefixPresent", prefix != "", "suffixPresent", suffix != "")
 	}
 
 	// Get and apply environment variable if exists
@@ -197,12 +198,12 @@ func (f *AffixedEnvFeeder) setFieldFromEnv(field reflect.Value, fieldType *refle
 	if exists && envValue != "" {
 		if f.verboseDebug && f.logger != nil {
 			source := catalog.GetSource(envName)
-			f.logger.Debug("AffixedEnvFeeder: Environment variable found", "envName", envName, "envValue", envValue, "source", source)
+			f.logger.Debug("AffixedEnvFeeder: Environment variable found", "envNamePresent", envName != "", "sourceKind", configSourceKind(source))
 		}
 		err := setFieldValue(field, envValue)
 		if err != nil {
 			if f.verboseDebug && f.logger != nil {
-				f.logger.Debug("AffixedEnvFeeder: Failed to set field value", "envName", envName, "envValue", envValue, "error", err)
+				f.logger.Debug("AffixedEnvFeeder: Failed to set field value", "envNamePresent", envName != "", "errorType", fmt.Sprintf("%T", err))
 			}
 			return err
 		}
@@ -222,11 +223,11 @@ func (f *AffixedEnvFeeder) setFieldFromEnv(field reflect.Value, fieldType *refle
 		})
 
 		if f.verboseDebug && f.logger != nil {
-			f.logger.Debug("AffixedEnvFeeder: Successfully set field value", "envName", envName, "envValue", envValue)
+			f.logger.Debug("AffixedEnvFeeder: Successfully set field value", "envNamePresent", envName != "")
 		}
 		return nil
 	} else if f.verboseDebug && f.logger != nil {
-		f.logger.Debug("AffixedEnvFeeder: Environment variable not found or empty", "envName", envName)
+		f.logger.Debug("AffixedEnvFeeder: Environment variable not found or empty", "envNamePresent", envName != "")
 	}
 	return nil
 }
@@ -237,7 +238,7 @@ func setFieldValue(field reflect.Value, strValue string) error {
 	if field.Type() == reflect.TypeOf(time.Duration(0)) {
 		duration, err := time.ParseDuration(strValue)
 		if err != nil {
-			return fmt.Errorf("cannot convert value to type %v: %w", field.Type(), err)
+			return fmt.Errorf("cannot convert value to type %v: %w", field.Type(), safeConfigConversionCause(err))
 		}
 		field.Set(reflect.ValueOf(duration))
 		return nil
@@ -245,7 +246,7 @@ func setFieldValue(field reflect.Value, strValue string) error {
 
 	convertedValue, err := cast.FromType(strValue, field.Type())
 	if err != nil {
-		return fmt.Errorf("cannot convert value to type %v: %w", field.Type(), err)
+		return fmt.Errorf("cannot convert value to type %v: %w", field.Type(), safeConfigConversionCause(err))
 	}
 
 	if !field.CanSet() {
@@ -254,4 +255,19 @@ func setFieldValue(field reflect.Value, strValue string) error {
 
 	field.Set(reflect.ValueOf(convertedValue))
 	return nil
+}
+
+// Conversion errors from strconv, time and external conversion packages can
+// include the input text. Preserve known error categories, not its contents.
+var errInvalidConfigurationValue = errors.New("invalid configuration value")
+
+func safeConfigConversionCause(err error) error {
+	switch {
+	case errors.Is(err, strconv.ErrSyntax):
+		return strconv.ErrSyntax
+	case errors.Is(err, strconv.ErrRange):
+		return strconv.ErrRange
+	default:
+		return errInvalidConfigurationValue
+	}
 }
