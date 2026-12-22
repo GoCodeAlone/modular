@@ -271,3 +271,64 @@ func TestConfigDiagnosticsDotenvParsedKey(t *testing.T) {
 		t.Error("dotenv line metadata omitted")
 	}
 }
+
+type diagnosticSetup struct {
+	Token       string
+	setupErr    error
+	validateErr error
+}
+
+func (d *diagnosticSetup) Setup() error    { return d.setupErr }
+func (d *diagnosticSetup) Validate() error { return d.validateErr }
+
+type diagnosticFailFeeder struct{ err error }
+
+func (d diagnosticFailFeeder) Feed(any) error { return d.err }
+
+type diagnosticModuleFeeder struct{ diagnosticFailFeeder }
+
+func (d diagnosticModuleFeeder) FeedWithModuleContext(any, string) error { return d.err }
+
+type diagnosticComplexFeeder struct{ diagnosticFailFeeder }
+
+func (d diagnosticComplexFeeder) FeedKey(string, any) error { return d.err }
+
+func TestConfigDiagnosticControlFlowErrors(t *testing.T) {
+	secretErr := errors.New(diagnosticSecret)
+	for _, tc := range []struct {
+		name    string
+		f       Feeder
+		target  *diagnosticSetup
+		wantErr bool
+	}{
+		{"module-feeder", diagnosticModuleFeeder{diagnosticFailFeeder{secretErr}}, &diagnosticSetup{}, true},
+		{"regular-feeder", diagnosticFailFeeder{secretErr}, &diagnosticSetup{}, true},
+		{"complex-feeder", diagnosticComplexFeeder{diagnosticFailFeeder{secretErr}}, &diagnosticSetup{}, true},
+		{"validation", diagnosticModuleFeeder{}, &diagnosticSetup{validateErr: secretErr}, true},
+		{"setup", diagnosticModuleFeeder{}, &diagnosticSetup{setupErr: secretErr}, true},
+		{"success", diagnosticModuleFeeder{}, &diagnosticSetup{}, false},
+	} {
+		for _, moduleAware := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/module=%t", tc.name, moduleAware), func(t *testing.T) {
+				l := &diagnosticCapture{}
+				c := NewConfig().SetVerboseDebug(true, l).AddFeeder(tc.f)
+				var err error
+				if moduleAware {
+					err = c.FeedWithModuleContext(tc.target, diagnosticOpaque)
+				} else {
+					c.AddStructKey(diagnosticOpaque, tc.target)
+					err = c.Feed()
+				}
+				if tc.wantErr != (err != nil) {
+					t.Fatalf("unexpected outcome: %v", err)
+				}
+				if strings.Contains(l.lines.String(), diagnosticSecret) || strings.Contains(l.lines.String(), diagnosticOpaque) {
+					t.Fatal("sensitive diagnostics leaked")
+				}
+				if l.lines.Len() == 0 {
+					t.Fatal("no diagnostic metadata")
+				}
+			})
+		}
+	}
+}
