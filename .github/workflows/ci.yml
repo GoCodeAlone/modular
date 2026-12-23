@@ -124,21 +124,22 @@ jobs:
 
 
   lint:
+    env:
+      GOTOOLCHAIN: local # Keep the selected lint toolchain exact.
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
 
       - uses: actions/setup-go@v7
         with:
-          go-version: ${{ env.GO_VERSION }}
+          go-version-file: .go-lint-version
           cache-dependency-path: go.sum
 
       - name: golangci-lint
         uses: golangci/golangci-lint-action@v9
         # See: https://github.com/marketplace/actions/golangci-lint for configuration options
         with:
-          # Optional: version of golangci-lint to use in form of v1.2 or v1.2.3 or `latest` to use the latest version
-          version: latest
+          version-file: .golangci-lint-version
           args: -c .golangci.github.yml
 
   merge-coverage:
