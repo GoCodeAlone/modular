@@ -448,10 +448,8 @@ jobs:
     needs: release
     if: needs.release.result == 'success' && needs.release.outputs.core_changed == 'true' && inputs.skipModuleBump != true
     permissions:
-      contents: write      # callee (auto-bump-modules) commits, pushes branch, merges PR
-      pull-requests: write # callee creates and merges the bump PR
-      actions: read        # callee reads workflow run status
-      checks: write        # callee writes check results
+      contents: write      # callee proposes the module dependency branch
+      pull-requests: write # callee opens a PR for ordinary review and checks
     uses: ./.github/workflows/auto-bump-modules.yml
     with:
       coreVersion: ${{ needs.release.outputs.released_version }}

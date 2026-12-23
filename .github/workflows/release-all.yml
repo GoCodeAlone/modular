@@ -12,12 +12,9 @@ on:
         default: patch
 
 permissions:
-  # Need contents write for tagging/releases, actions write for workflow dispatches,
-  # pull-requests & checks write are required by the called auto-bump-modules workflow
+  # Existing release jobs publish tags; proposal jobs need PR creation.
   contents: write
-  actions: write
   pull-requests: write
-  checks: write
 
 jobs:
 
@@ -25,6 +22,8 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       core_changed: ${{ steps.core.outputs.core_changed }}
+      core_pins_current: ${{ steps.core.outputs.core_pins_current }}
+      latest_core_tag: ${{ steps.core.outputs.latest_core_tag }}
       modules_with_changes: ${{ steps.modules.outputs.modules_with_changes }}
       modules_without_changes: ${{ steps.modules.outputs.modules_without_changes }}
     steps:
@@ -63,6 +62,14 @@ jobs:
             fi
             if [ -n "$RELEVANT" ]; then HAS_CHANGES=true; fi
           fi
+          PINS_CURRENT=true
+          for modfile in modules/*/go.mod; do
+            [ -f "$modfile" ] || continue
+            pin=$(awk '$1 == "github.com/GoCodeAlone/modular" {print $2} $1 == "require" && $2 == "github.com/GoCodeAlone/modular" {print $3}' "$modfile")
+            if [ -z "$LATEST_TAG" ] || [ "$pin" != "$LATEST_TAG" ]; then PINS_CURRENT=false; fi
+          done
+          echo "latest_core_tag=$LATEST_TAG" >> "$GITHUB_OUTPUT"
+          echo "core_pins_current=$PINS_CURRENT" >> "$GITHUB_OUTPUT"
           echo "core_changed=$HAS_CHANGES" >> $GITHUB_OUTPUT
           echo "Core changed? $HAS_CHANGES"
 
@@ -154,18 +161,16 @@ jobs:
       skipModuleBump: true
     secrets: inherit
 
-  # Run optional core cleanup (e.g., formatting, generated artifacts) and open/merge PR
+  # Run optional core cleanup and propose a normally reviewed PR.
   core-cleanup:
     needs: release-core
     if: needs.release-core.result == 'success'
     runs-on: ubuntu-latest
     outputs:
-      pr_created: ${{ steps.pr.outputs.created || 'false' }}
-      pr_merged: ${{ steps.merge.outputs.merged || 'false' }}
+      review_required: ${{ steps.pr.outputs.review_required }}
     permissions:
       contents: write
       pull-requests: write
-      checks: write
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -184,63 +189,45 @@ jobs:
           set -euo pipefail
           # Placeholder for future auto-generated tasks (e.g. regenerate docs)
           go fmt ./... >/dev/null 2>&1 || true
-      - name: Create cleanup PR if changes
+      - name: Propose cleanup PR if changes
         id: pr
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CORE: ${{ needs.release-core.outputs.released_version }}
         run: |
-          set -euo pipefail
-          BRANCH=auto/post-release-core-cleanup-${{ needs.release-core.outputs.released_version }}
-          git config user.name 'github-actions'
-          git config user.email 'github-actions@users.noreply.github.com'
-          git checkout -b "$BRANCH" || git checkout "$BRANCH"
-          if git diff --quiet; then
-            echo 'No cleanup changes.'
-            echo "created=false" >> $GITHUB_OUTPUT
-            exit 0
-          fi
-          git add .
-            git commit -m "chore: post-release core cleanup for ${{ needs.release-core.outputs.released_version }}" || true
-          git push origin "$BRANCH" || true
-          PR_URL=$(gh pr view "$BRANCH" --json url --jq .url 2>/dev/null || gh pr create --title "chore: post-release core cleanup ${BRANCH}" --body "Automated housekeeping after core release." --head "$BRANCH" --base main --draft=false)
-          echo "pr_url=$PR_URL" >> $GITHUB_OUTPUT
-          echo "created=true" >> $GITHUB_OUTPUT
-      - name: Auto-approve
-        if: steps.pr.outputs.created == 'true'
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          set -euo pipefail
-          gh pr review ${{ steps.pr.outputs.pr_url }} --approve || true
-      - name: Merge cleanup PR
-        id: merge
-        if: steps.pr.outputs.created == 'true'
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: |
-          set -euo pipefail
-          if gh pr merge ${{ steps.pr.outputs.pr_url }} --squash --delete-branch --auto --admin; then
-            echo "merged=true" >> $GITHUB_OUTPUT
-          else
-            echo "merged=false" >> $GITHUB_OUTPUT
-          fi
+          bash scripts/propose-reviewed-release-pr.sh "auto/post-release-core-cleanup-${CORE}" \
+            "chore: post-release core cleanup for ${CORE}" \
+            "Automated housekeeping after core release."
 
   # After the actual core release tag is created, run a definitive bump to that released version.
   post-release-bump:
     needs:
       - release-core
       - core-cleanup
-    if: needs.release-core.result == 'success' && (needs.core-cleanup.outputs.pr_created == 'false' || needs.core-cleanup.outputs.pr_merged == 'true')
+    if: needs.release-core.result == 'success' && needs.core-cleanup.result == 'success' && needs.core-cleanup.outputs.review_required == 'false'
     uses: ./.github/workflows/auto-bump-modules.yml
     with:
       coreVersion: ${{ needs.release-core.outputs.released_version }}
     secrets:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
+  # A previous run may have published core and paused for cleanup review.
+  # Propose the outstanding pin update on rerun without releasing modules.
+  resume-core-bump:
+    needs:
+      - detect
+      - ensure-core
+    if: needs.detect.outputs.core_changed == 'false' && needs.detect.outputs.core_pins_current == 'false' && needs.detect.outputs.latest_core_tag != '' && needs.ensure-core.result == 'success'
+    uses: ./.github/workflows/auto-bump-modules.yml
+    with:
+      coreVersion: ${{ needs.detect.outputs.latest_core_tag }}
+    secrets:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
   # Case 1: Core did NOT change, release modules directly
   release-modules-no-core-change:
     needs: detect
-    if: needs.detect.outputs.modules_with_changes != '[]' && needs.detect.outputs.core_changed != 'true'
+    if: needs.detect.outputs.modules_with_changes != '[]' && needs.detect.outputs.core_changed != 'true' && needs.detect.outputs.core_pins_current == 'true'
     strategy:
       matrix:
         module: ${{ fromJson(needs.detect.outputs.modules_with_changes) }}
@@ -255,7 +242,7 @@ jobs:
     needs:
       - detect
       - post-release-bump
-    if: needs.detect.outputs.modules_with_changes != '[]' && needs.detect.outputs.core_changed == 'true' && needs.post-release-bump.result == 'success'
+    if: needs.detect.outputs.modules_with_changes != '[]' && needs.detect.outputs.core_changed == 'true' && needs.post-release-bump.result == 'success' && needs.post-release-bump.outputs.review_required == 'false'
     strategy:
       matrix:
         module: ${{ fromJson(needs.detect.outputs.modules_with_changes) }}
@@ -438,6 +425,7 @@ jobs:
       - ensure-core
       - ensure-modules
       - post-release-bump
+      - resume-core-bump
       - core-cleanup
     if: always()
     steps:
@@ -450,10 +438,13 @@ jobs:
           echo '-----------------------------------------'
           if [ "${{ needs.detect.outputs.core_changed }}" = "true" ]; then
             echo "Core: attempted release -> ${{ needs.release-core.result }}"
-            echo "Core cleanup PR: created=${{ needs.core-cleanup.outputs.pr_created }} merged=${{ needs.core-cleanup.outputs.pr_merged }} (job result: ${{ needs.core-cleanup.result }})"
-            echo "Post-release bump job result: ${{ needs.post-release-bump.result }}"
+            echo "Core cleanup review required: ${{ needs.core-cleanup.outputs.review_required }} (job result: ${{ needs.core-cleanup.result }})"
+            echo "Post-release bump job result: ${{ needs.post-release-bump.result }}; review required: ${{ needs.post-release-bump.outputs.review_required }}"
+            echo 'If a proposal is pending, merge it normally after independent review and checks, then rerun on main.'
           else
             echo "Core: no changes; ensure job result -> ${{ needs.ensure-core.result }}"
+            echo "Resume dependency bump: ${{ needs.resume-core-bump.result }}; review required: ${{ needs.resume-core-bump.outputs.review_required }}"
+            echo "If pins are stale, merge the reviewed bump proposal and rerun on main before releasing changed modules."
           fi
           MWCH='${{ needs.detect.outputs.modules_with_changes }}'
           MWOUT='${{ needs.detect.outputs.modules_without_changes }}'

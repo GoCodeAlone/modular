@@ -25,6 +25,9 @@ jobs:
       - name: Test release source binding (offline)
         run: bash scripts/test-create-release-tag.sh
 
+      - name: Test reviewed release proposal boundary (offline)
+        run: bash scripts/test-propose-reviewed-release-pr.sh
+
       - name: Set up Go
         uses: actions/setup-go@v7
         with:

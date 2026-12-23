@@ -184,6 +184,32 @@ According to semantic versioning:
 
 Our workflows use contract-based detection to suggest appropriate version bumps, but you can override this with manual version input or by selecting a different release type.
 
+## Reviewed core and module dependency updates
+
+Core releases can automatically propose a module dependency bump PR. Release
+workflows never approve or merge their own PRs, force-push existing proposal
+branches, or bypass normal repository checks. Review the exact proposal and
+wait for all required checks before merging normally. If a cleanup or bump PR
+is pending, the orchestrated release stops the dependent module-release phase.
+After the reviewed proposal is merged, rerun on `main` with current module pins.
+The no-core-change route also defers changed module releases when their core
+pins have not caught up to the latest core tag. On a rerun after core cleanup,
+that route ensures the existing core release and automatically proposes the
+missing dependency bump through the same reviewed PR helper. Merge that bump
+after its checks pass, then rerun Release All on main; modules cannot release
+from the stale-pin run. Manual Auto Bump accepts a stable numeric version
+(e.g. v1.13.7), with or without the v prefix.
+
+Proposals use the repository-scoped GitHub Actions token, not a broad app
+or management credential. GitHub may require admission of workflow runs
+for a bot-created PR: approve its exact pending runs using the PR page, then
+wait for the normal checks and independently review the exact source. The
+proposal job succeeding does not mean its PR is qualified.
+
+Existing released tags remain
+unchanged; independently reviewed module releases can proceed in dependency
+order once their pins and tests are qualified.
+
 ## Two-Step Release Process for v2+
 
 When releasing a major version v2 or higher for the first time, follow this process:
