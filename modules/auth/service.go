@@ -164,14 +164,8 @@ func (s *Service) ValidateToken(tokenString string) (*Claims, error) {
 
 	if err != nil {
 		if strings.Contains(err.Error(), "token is expired") {
-			// Emit token expired event
-			tokenPrefix := tokenString
-			if len(tokenString) > 20 {
-				tokenPrefix = tokenString[:20] + "..."
-			}
-			s.emitEvent(context.Background(), EventTypeTokenExpired, map[string]interface{}{
-				"tokenString": tokenPrefix, // Only log prefix for security
-			}, nil)
+			// The CloudEvent ID provides event correlation without exposing token bytes.
+			s.emitEvent(context.Background(), EventTypeTokenExpired, map[string]interface{}{"tokenType": "access"}, nil)
 			return nil, ErrTokenExpired
 		}
 		return nil, ErrTokenInvalid
@@ -267,15 +261,7 @@ func (s *Service) RefreshToken(refreshTokenString string) (*TokenPair, error) {
 
 	if err != nil {
 		if strings.Contains(err.Error(), "token is expired") {
-			// Emit token expired event for refresh token
-			tokenPrefix := refreshTokenString
-			if len(refreshTokenString) > 10 {
-				tokenPrefix = refreshTokenString[:10] + "..."
-			}
-			s.emitEvent(context.Background(), EventTypeTokenExpired, map[string]interface{}{
-				"token":     tokenPrefix, // Only show first 10 chars for security
-				"tokenType": "refresh",
-			}, nil)
+			s.emitEvent(context.Background(), EventTypeTokenExpired, map[string]interface{}{"tokenType": "refresh"}, nil)
 			return nil, ErrTokenExpired
 		}
 		return nil, ErrTokenInvalid
@@ -415,10 +401,8 @@ func (s *Service) CreateSession(userID string, metadata map[string]interface{}) 
 
 	// Emit session created event
 	s.emitEvent(context.Background(), EventTypeSessionCreated, map[string]interface{}{
-		"sessionID": sessionID,
 		"userID":    userID,
 		"expiresAt": session.ExpiresAt,
-		"metadata":  metadata, // Include metadata in data instead of extensions
 	}, nil)
 
 	return session, nil
@@ -433,15 +417,14 @@ func (s *Service) GetSession(sessionID string) (*Session, error) {
 			if session != nil {
 				userID = session.UserID
 			}
-			s.emitEvent(context.Background(), EventTypeSessionExpired, map[string]interface{}{"sessionID": sessionID, "userID": userID}, nil)
+			s.emitEvent(context.Background(), EventTypeSessionExpired, map[string]interface{}{"userID": userID}, nil)
 		}
 		return nil, err
 	}
 
 	// Emit session accessed event
 	s.emitEvent(context.Background(), EventTypeSessionAccessed, map[string]interface{}{
-		"sessionID": sessionID,
-		"userID":    session.UserID,
+		"userID": session.UserID,
 	}, nil)
 
 	return session, nil
@@ -465,8 +448,7 @@ func (s *Service) DeleteSession(sessionID string) error {
 
 	// Emit session destroyed event
 	s.emitEvent(context.Background(), EventTypeSessionDestroyed, map[string]interface{}{
-		"sessionID": sessionID,
-		"userID":    userID,
+		"userID": userID,
 	}, nil)
 
 	return nil
@@ -539,7 +521,6 @@ func (s *Service) GetOAuth2AuthURL(provider, state string) (string, error) {
 	// Emit OAuth2 auth URL generated event
 	s.emitEvent(context.Background(), EventTypeOAuth2AuthURL, map[string]interface{}{
 		"provider": provider,
-		"state":    state,
 	}, nil)
 
 	return authURL, nil
@@ -574,7 +555,6 @@ func (s *Service) ExchangeOAuth2Code(provider, code, state string) (*OAuth2Resul
 	// Emit OAuth2 exchange successful event
 	s.emitEvent(context.Background(), EventTypeOAuth2Exchange, map[string]interface{}{
 		"provider": provider,
-		"userInfo": userInfo,
 	}, map[string]interface{}{
 		"expiresAt": token.Expiry,
 	})
