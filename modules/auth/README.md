@@ -171,7 +171,7 @@ if err != nil {
 state := "random-state-string"
 authURL, err := authService.GetOAuth2AuthURL("google", state)
 if err != nil {
-    log.Fatal(err)
+    log.Fatal("OAuth2 authorization URL creation failed")
 }
 
 // Redirect user to authURL...
@@ -180,10 +180,13 @@ if err != nil {
 code := "authorization-code-from-callback"
 result, err := authService.ExchangeOAuth2Code("google", code, state)
 if err != nil {
-    log.Fatal(err)
+    log.Fatal("OAuth2 code exchange failed")
 }
 
-log.Printf("OAuth2 Result: %+v", result)
+// Use result only in the authorized request/session context; never log
+// returned tokens, provider payloads, or raw provider error bodies.
+_ = result
+log.Print("OAuth2 code exchange succeeded")
 ```
 
 ### Custom User and Session Stores
@@ -337,3 +340,31 @@ concurrently revoked or expired session. Implement both atomic methods using
 a store transaction or equivalent conditional update, and perform expiration
 cleanup atomically. Access still rejects expired/inactive legacy records; use
 the store's cleanup mechanism to remove stale records safely.
+
+### Authentication event payloads
+
+Auth event types remain unchanged, but subscribers must migrate away from
+credential-bearing payload fields. All event types below have the prefix
+`com.modular.auth.`. This table describes the changed fields and the safe data
+that remains:
+
+| Event type (suffix) | Removed data fields | Retained or replacement data |
+| --- | --- | --- |
+| `session.created` | `sessionID`, `metadata` | `userID`, `expiresAt` |
+| `session.accessed`, `session.destroyed`, `session.expired` | `sessionID` | `userID` (when known) |
+| `token.expired` (access) | `tokenString` | `tokenType: "access"` |
+| `token.expired` (refresh) | `token` | `tokenType: "refresh"` |
+| `oauth2.auth_url` | `state` | `provider` |
+| `oauth2.exchange` | `userInfo` | `provider`; expiration metadata remains |
+
+Stop reading the removed fields in event handlers. Use the CloudEvent `id`
+for per-event tracing and deduplication only: it is generated independently
+for each emitted event and is not a session identifier or a correlation key
+across a session's lifecycle. For cross-event correlation, an application
+must maintain its own non-secret operational identifier in an authorized
+context rather than repurposing bearer session IDs or JWTs. There is no safe
+automatic substitution for the removed secrets. Obtain session metadata,
+OAuth state, and OAuth results only through the authorized request/service
+response or session context, not the observer event stream. Existing logs
+from earlier releases may contain credentials; restrict their access and
+expire affected sessions using the application's normal revocation procedures.
