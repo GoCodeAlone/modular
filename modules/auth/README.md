@@ -226,8 +226,10 @@ For new first-party token-pair issuance, the concrete `*auth.Service` also
 offers `GenerateTokenWithProtectedClaims(userID, claims)`. This opt-in method
 rejects names owned by the issuer (including registered JWT claim names and
 their case-folded aliases) before signing; it does not add a required method
-to the existing `AuthService` interface. Legacy `GenerateToken` and
-`RefreshToken` remain unchanged for compatibility. Ordinary email, role and
+to the existing `AuthService` interface. Legacy direct `GenerateToken` remains
+unchanged. `RefreshToken` uses the guard for its fixed, current stored-user
+output attributes; legacy refresh-token verification, return shape and public
+contract remain unchanged. Ordinary email, role and
 permission values still require a trusted caller. See the
 [jwtpolicy contract](jwtpolicy/README.md) for the exact reserved names, error,
 scope, and separate verification migration.

@@ -31,7 +31,7 @@ Feature: Authentication Module
     And the error should indicate token expiration
 
   Scenario: Refresh JWT token
-    Given I have a valid JWT token
+    Given I have a valid refresh token
     When I refresh the token
     Then a new token should be generated
     And the new token should have updated expiration
@@ -139,7 +139,7 @@ Feature: Authentication Module
 
   Scenario: Emit events during token refresh
     Given I have an auth module with event observation enabled
-    And I have a valid JWT token
+    And I have a valid refresh token
     When I refresh the token
     Then a token refreshed event should be emitted
 

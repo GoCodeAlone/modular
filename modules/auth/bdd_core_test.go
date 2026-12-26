@@ -57,6 +57,11 @@ type AuthBDDTestContext struct {
 	token            string
 	refreshToken     string
 	newToken         string
+	newRefreshPair   *TokenPair
+	refreshBefore    time.Time
+	refreshAfter     time.Time
+	refreshOldExpiry time.Time
+	refreshCounter   int64
 	lastError        error
 	strengthError    error
 	claims           *Claims
@@ -80,6 +85,11 @@ func (ctx *AuthBDDTestContext) resetContext() {
 	ctx.token = ""
 	ctx.refreshToken = ""
 	ctx.newToken = ""
+	ctx.newRefreshPair = nil
+	ctx.refreshBefore = time.Time{}
+	ctx.refreshAfter = time.Time{}
+	ctx.refreshOldExpiry = time.Time{}
+	ctx.refreshCounter = 0
 	ctx.lastError = nil
 	ctx.strengthError = nil
 	ctx.claims = nil

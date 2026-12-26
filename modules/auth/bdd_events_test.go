@@ -412,13 +412,21 @@ func (ctx *AuthBDDTestContext) aTokenExpiredEventShouldBeEmitted() error {
 }
 
 func (ctx *AuthBDDTestContext) iHaveAValidRefreshToken() error {
-	// Generate a token pair first
-	err := ctx.iHaveUserCredentialsAndJWTConfiguration()
+	ctx.user = refreshFixtureUser()
+	if err := ctx.service.userStore.CreateUser(context.Background(), ctx.user); err != nil {
+		return fmt.Errorf("create refresh fixture user: %w", err)
+	}
+	// A real signed earlier refresh token makes expiry extension deterministic
+	// without waiting for the wall clock to advance by a whole second.
+	signed, expiry, err := signedRefreshFixture(ctx.service, ctx.user.ID, jwt.SigningMethodHS256, []byte(ctx.service.config.JWT.Secret), func(c jwt.MapClaims) {
+		c["sub"] = ctx.user.ID
+		c["iss"] = ctx.service.config.JWT.Issuer
+	})
 	if err != nil {
 		return err
 	}
-
-	return ctx.iGenerateAJWTTokenForTheUser()
+	ctx.refreshToken, ctx.refreshOldExpiry = signed, expiry
+	return nil
 }
 
 func (ctx *AuthBDDTestContext) aTokenRefreshedEventShouldBeEmitted() error {
@@ -429,7 +437,7 @@ func (ctx *AuthBDDTestContext) aNewAccessTokenShouldBeProvided() error {
 	if ctx.newToken == "" {
 		return fmt.Errorf("no new access token was provided")
 	}
-	return nil
+	return ctx.theNewTokenShouldHaveUpdatedExpiration()
 }
 
 // Event validation step - ensures all registered events are emitted during testing

@@ -317,7 +317,7 @@ func (s *Service) RefreshToken(refreshTokenString string) (*TokenPair, error) {
 		"permissions": user.Permissions,
 	}
 
-	newTokenPair, err := s.GenerateToken(userID, customClaims)
+	newTokenPair, err := s.GenerateTokenWithProtectedClaims(userID, customClaims)
 	if err != nil {
 		return nil, err
 	}
