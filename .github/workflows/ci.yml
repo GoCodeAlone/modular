@@ -28,6 +28,12 @@ jobs:
       - name: Test reviewed release proposal boundary (offline)
         run: bash scripts/test-propose-reviewed-release-pr.sh
 
+      - name: Test immutable lint baseline (offline)
+        run: bash scripts/test-resolve-ci-lint-base.sh
+
+      - name: Test required module summary gate (offline)
+        run: bash scripts/test-check-module-ci-summary.sh
+
       - name: Set up Go
         uses: actions/setup-go@v7
         with:
@@ -132,6 +138,15 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Resolve immutable lint baseline
+        id: lint-base
+        env:
+          CI_EVENT_NAME: ${{ github.event_name }}
+          CI_EVENT_BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before || '' }}
+        run: bash scripts/resolve-ci-lint-base.sh >> "$GITHUB_OUTPUT"
 
       - uses: actions/setup-go@v7
         with:
@@ -143,7 +158,7 @@ jobs:
         # See: https://github.com/marketplace/actions/golangci-lint for configuration options
         with:
           version-file: .golangci-lint-version
-          args: -c .golangci.github.yml
+          args: -c .golangci.github.yml ${{ steps.lint-base.outputs.args }}
 
   merge-coverage:
     name: Merge Unit/CLI/BDD Coverage
