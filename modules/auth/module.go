@@ -42,10 +42,11 @@ const (
 // The module is designed to work with pluggable stores for users and sessions,
 // defaulting to in-memory implementations if external stores are not provided.
 type Module struct {
-	config  *Config
-	service *Service
-	logger  modular.Logger
-	subject modular.Subject // For event emission
+	config            *Config
+	service           *Service
+	logger            modular.Logger
+	subject           modular.Subject  // For event emission
+	snapshotUserStore *MemoryUserStore // explicit opt-in, retained through both lifecycle phases
 }
 
 // NewModule creates a new authentication module.
@@ -57,6 +58,25 @@ type Module struct {
 //	app.RegisterModule(authModule)
 func NewModule() modular.Module {
 	return &Module{}
+}
+
+// NewModuleWithSnapshotUserStore explicitly binds an opted-in memory user
+// store to the module's lifecycle. The caller retains access to the same store
+// for explicit record operations. Nil and legacy stores are refused, as is a
+// conflicting named user_store service. NewModule and its historical defaults
+// remain unchanged.
+func NewModuleWithSnapshotUserStore(store *MemoryUserStore) (modular.Module, error) {
+	if store == nil || !store.snapshots {
+		return nil, ErrSnapshotUserStoreRequired
+	}
+	return &Module{snapshotUserStore: store}, nil
+}
+
+func (m *Module) defaultUserStore() UserStore {
+	if m.snapshotUserStore != nil {
+		return m.snapshotUserStore
+	}
+	return NewMemoryUserStore()
 }
 
 // Name returns the module name.
@@ -106,7 +126,7 @@ func (m *Module) Init(app modular.Application) error {
 
 	// Create the auth service with default stores
 	// The constructor will replace these with injected stores if available
-	userStore := NewMemoryUserStore()
+	userStore := m.defaultUserStore()
 	sessionStore := NewMemorySessionStore()
 	m.service = NewService(m.config, userStore, sessionStore)
 
@@ -189,9 +209,14 @@ func (m *Module) RequiresServices() []modular.ServiceDependency {
 func (m *Module) Constructor() modular.ModuleConstructor {
 	return func(app modular.Application, services map[string]any) (modular.Module, error) {
 		// Get user store (use injected if provided)
-		var userStore UserStore = NewMemoryUserStore() // default
+		userStore := m.defaultUserStore()
 		if us, ok := services["user_store"]; ok {
-			if userStoreImpl, ok := us.(UserStore); ok {
+			if m.snapshotUserStore != nil {
+				configured, ok := us.(*MemoryUserStore)
+				if !ok || configured != m.snapshotUserStore {
+					return nil, ErrSnapshotUserStoreConflict
+				}
+			} else if userStoreImpl, ok := us.(UserStore); ok {
 				userStore = userStoreImpl
 			} else {
 				return nil, ErrUserStoreNotInterface

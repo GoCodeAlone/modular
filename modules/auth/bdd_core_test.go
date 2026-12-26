@@ -46,35 +46,36 @@ func (o *testObserver) snapshot() []cloudevents.Event {
 
 // AuthBDDTestContext holds shared state across steps
 type AuthBDDTestContext struct {
-	app              modular.Application
-	observableApp    modular.Application
-	module           *Module
-	service          *Service
-	user             *User
-	userID           string
-	password         string
-	hashedPassword   string
-	token            string
-	refreshToken     string
-	newToken         string
-	newRefreshPair   *TokenPair
-	refreshBefore    time.Time
-	refreshAfter     time.Time
-	refreshOldExpiry time.Time
-	refreshCounter   int64
-	lastError        error
-	strengthError    error
-	claims           *Claims
-	session          *Session
-	sessionID        string
-	oauthURL         string
-	oauthResult      *OAuth2Result
-	mockOAuth2Server *MockOAuth2Server
-	testObserver     *testObserver
-	authError        error
-	authResult       *User
-	verifyResult     bool
-	originalFeeders  []modular.Feeder
+	app               modular.Application
+	observableApp     modular.Application
+	module            *Module
+	service           *Service
+	user              *User
+	userID            string
+	password          string
+	hashedPassword    string
+	token             string
+	refreshToken      string
+	newToken          string
+	newRefreshPair    *TokenPair
+	refreshBefore     time.Time
+	refreshAfter      time.Time
+	refreshOldExpiry  time.Time
+	refreshCounter    int64
+	lastError         error
+	strengthError     error
+	claims            *Claims
+	session           *Session
+	sessionID         string
+	oauthURL          string
+	oauthResult       *OAuth2Result
+	mockOAuth2Server  *MockOAuth2Server
+	testObserver      *testObserver
+	authError         error
+	authResult        *User
+	verifyResult      bool
+	originalFeeders   []modular.Feeder
+	snapshotUserStore bool
 }
 
 // resetContext resets per-scenario state (except shared config feeders restoration done in After hooks elsewhere)
@@ -133,7 +134,11 @@ func (ctx *AuthBDDTestContext) iHaveAModularApplicationWithAuthModuleConfigured(
 	authConfigProvider := modular.NewStdConfigProvider(authConfig)
 	mainConfigProvider := modular.NewStdConfigProvider(struct{}{})
 	ctx.app = modular.NewStdApplication(mainConfigProvider, logger)
-	ctx.module = NewModule().(*Module)
+	module, selected, err := ctx.newAuthModule()
+	if err != nil {
+		return err
+	}
+	ctx.module = module
 	ctx.app.RegisterConfigSection("auth", authConfigProvider)
 	ctx.app.RegisterModule(ctx.module)
 	if err := ctx.app.Init(); err != nil {
@@ -144,7 +149,24 @@ func (ctx *AuthBDDTestContext) iHaveAModularApplicationWithAuthModuleConfigured(
 		return fmt.Errorf("failed to get auth service: %w", err)
 	}
 	ctx.service = &svc
+	if selected != nil && ctx.service.userStore != selected {
+		return fmt.Errorf("snapshot BDD store was not injected")
+	}
 	return nil
+}
+
+// newAuthModule explicitly selects the same module factory used by
+// applications. Default fixtures and runtime configuration are unchanged.
+func (ctx *AuthBDDTestContext) newAuthModule() (*Module, *MemoryUserStore, error) {
+	if !ctx.snapshotUserStore {
+		return NewModule().(*Module), nil, nil
+	}
+	store := NewSnapshotMemoryUserStore()
+	module, err := NewModuleWithSnapshotUserStore(store)
+	if err != nil {
+		return nil, nil, err
+	}
+	return module.(*Module), store, nil
 }
 
 // InitializeAuthScenario initializes the auth BDD test scenario
@@ -202,6 +224,17 @@ func TestAuthModuleBDD(t *testing.T) {
 
 	if suite.Run() != 0 {
 		t.Fatal("non-zero status returned, failed to run feature tests")
+	}
+}
+
+// TestAuthSnapshotStoreBDD runs the actual same feature definitions and step
+// implementations against the opt-in store, through ordinary module DI.
+func TestAuthSnapshotStoreBDD(t *testing.T) {
+	suite := godog.TestSuite{ScenarioInitializer: func(ctx *godog.ScenarioContext) {
+		(&AuthBDDTestContext{snapshotUserStore: true}).initBDDSteps(ctx)
+	}, Options: &godog.Options{Format: "pretty", Paths: []string{"features"}, TestingT: t, Strict: true}}
+	if suite.Run() != 0 {
+		t.Fatal("snapshot store auth BDD failed")
 	}
 }
 
