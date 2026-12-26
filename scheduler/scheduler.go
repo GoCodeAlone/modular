@@ -516,6 +516,14 @@ func (s *Scheduler) finishCancelledAtomic(store AtomicJobStore, execution JobExe
 	return nil
 }
 
+// matchesRunningAttempt checks the current state against the exact claimed
+// revision and attempt, not just the reusable job ID.
+func matchesRunningAttempt(current, claimed Job) bool {
+	return current.ID == claimed.ID && current.Status == JobStatusRunning &&
+		current.Revision == claimed.Revision && current.AttemptID == claimed.AttemptID &&
+		current.UpdatedAt.Equal(claimed.UpdatedAt)
+}
+
 // executeJob runs only a freshly claimed occurrence, never a stale queue copy.
 func (s *Scheduler) executeJob(snapshot Job) {
 	job, ctx, claimed := s.beginJob(snapshot)
@@ -530,8 +538,27 @@ func (s *Scheduler) executeJob(snapshot Job) {
 		})
 	}
 	err := recordErr
+	// History recording and start event emission are separate operations from
+	// the claim. A competing scheduler may cancel during either. For an atomic
+	// store, re-read the authoritative occurrence immediately before invoking
+	// the callback. An unreadable or changed claim must not cause a replay or
+	// guessed outcome; leave its open history for reconciliation, except when
+	// the existing exact cancellation finalizer can close it.
+	admissionDenied := false
 	if err == nil {
-		err = executeJobCallback(ctx, job.JobFunc)
+		if atomicStore, ok := s.jobStore.(AtomicJobStore); ok {
+			current, readErr := atomicStore.GetJob(job.ID)
+			if readErr != nil || !matchesRunningAttempt(current, job) {
+				admissionDenied = true
+				err = ErrJobRevisionConflict
+				if s.logger != nil {
+					s.logger.Warn("Could not verify claim before callback", "jobID", job.ID)
+				}
+			}
+		}
+		if !admissionDenied {
+			err = executeJobCallback(ctx, job.JobFunc)
+		}
 	}
 	execution.EndTime = time.Now()
 	execution.Status = string(JobStatusCompleted)
@@ -553,7 +580,7 @@ func (s *Scheduler) executeJob(snapshot Job) {
 	}
 	current, readErr := s.jobStore.GetJob(job.ID)
 	committed := false
-	ownsAttempt := readErr == nil && current.Status == JobStatusRunning && current.Revision == job.Revision && current.AttemptID == job.AttemptID && current.UpdatedAt.Equal(job.UpdatedAt)
+	ownsAttempt := !admissionDenied && readErr == nil && matchesRunningAttempt(current, job)
 	if readErr == nil && current.Status == JobStatusCancelled && current.AttemptID == job.AttemptID {
 		execution.Status = string(JobStatusCancelled)
 	} else if !ownsAttempt {

@@ -19,6 +19,16 @@ this scheduler does not promise distributed exactly-once execution. Another
 scheduler sharing an atomic store can cancel authoritative state but cannot
 forcibly interrupt a callback in a different process.
 
+Before invoking a callback with an atomic store, the scheduler reads back the
+exact running revision and attempt after history recording and start-event
+emission. Observed cancellation prevents callback entry; the matching
+cancelled history may close without replacing the cancellation. Unproved
+admission leaves the open attempt for explicit reconciliation, without
+automatic recurrence or replay. This is a readback fence, not an atomic
+transaction with external callback side effects: cancellation after that
+last check can still race callback entry. The start event records the existing
+claim/history milestone, not proof of callback entry.
+
 Existing `JobStore` implementations still compile. The scheduler now calls
 `GetPendingJobs` rather than the legacy mutating `GetDueJobs` to dispatch;
 direct callers of `GetDueJobs` retain its old claim behavior. Legacy stores
