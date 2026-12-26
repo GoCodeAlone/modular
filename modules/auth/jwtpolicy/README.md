@@ -41,7 +41,23 @@ Workflow access tokens, HMAC method variants, and external identities must not
 be silently reinterpreted. Do not turn on this policy globally or create an
 indefinite missing-expiration exemption. Test real issuing and consuming routes,
 choose a finite old-token reissue/cutoff policy, and document any behavior
-change before switching the caller. This helper does not guard mint callers
-from overriding registered claims via custom claim maps. A reserved-claim
-issuance guard is a separate prerequisite
-for adopting this profile at existing minting and verification entry points.
+change before switching the caller.
+
+The verifier itself does not guard mint callers from overriding registered
+claims. New first-party mint callers may opt in to
+`CopyFirstPartyCustomClaims` before merging caller attributes with independently
+chosen issuer claims. It returns a shallow top-level map copy or the redacted
+`ErrReservedClaim`; it refuses the exact names and case-folded aliases of
+`iss`, `sub`, `aud`, `exp`, `nbf`, `iat`, `jti`, `type`, `user_id`, and
+`counter` regardless of value or whether a given issuer emits them. A nil map
+is accepted. Values must not be mutated concurrently with issuance; nested
+values are not copied. Ordinary identity attributes such as email, roles and
+permissions still require trusted caller authority, not merely this name guard.
+
+Modular offers an opt-in concrete `Service.GenerateTokenWithProtectedClaims`
+that applies the guard before the existing signer, without changing the
+`AuthService` interface or existing `GenerateToken` / `RefreshToken` behavior.
+This guard is not full strict-profile issuance: configured lifetimes and
+other legacy signing behavior remain unchanged. Verify compatibility with the
+strict profile separately before switching a consumer. External identity,
+M2M and other token profiles retain their independent policy.
