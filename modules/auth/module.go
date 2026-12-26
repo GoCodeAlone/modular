@@ -24,6 +24,7 @@ package auth
 import (
 	"context"
 	"fmt"
+	"reflect"
 
 	"github.com/GoCodeAlone/modular"
 	cloudevents "github.com/cloudevents/sdk-go/v2"
@@ -47,6 +48,8 @@ type Module struct {
 	logger            modular.Logger
 	subject           modular.Subject  // For event emission
 	snapshotUserStore *MemoryUserStore // explicit opt-in, retained through both lifecycle phases
+	namedUserStore    UserStore        // validated named dependency from Constructor
+	namedSessionStore SessionStore     // validated named dependency from Constructor
 }
 
 // NewModule creates a new authentication module.
@@ -124,10 +127,17 @@ func (m *Module) Init(app modular.Application) error {
 		return fmt.Errorf("auth module configuration validation failed: %w", err)
 	}
 
-	// Create the auth service with default stores
-	// The constructor will replace these with injected stores if available
+	// The framework calls Constructor before Init. Retain the validated
+	// named dependencies while constructing the service with the final config.
+	// Direct Init and missing dependencies still use fresh defaults.
 	userStore := m.defaultUserStore()
-	sessionStore := NewMemorySessionStore()
+	if m.namedUserStore != nil {
+		userStore = m.namedUserStore
+	}
+	var sessionStore SessionStore = NewMemorySessionStore()
+	if m.namedSessionStore != nil {
+		sessionStore = m.namedSessionStore
+	}
 	m.service = NewService(m.config, userStore, sessionStore)
 
 	// Set the event emitter in the service so it can emit events
@@ -199,6 +209,26 @@ func (m *Module) RequiresServices() []modular.ServiceDependency {
 	}
 }
 
+// namedStoreIsNil rejects explicitly registered nil-like implementations. A
+// typed nil satisfies an interface assertion but is not a usable store.
+func namedStoreIsNil(store any) bool {
+	if store == nil {
+		return true
+	}
+	value := reflect.ValueOf(store)
+	switch value.Kind() {
+	case reflect.Chan, reflect.Func, reflect.Interface, reflect.Map, reflect.Pointer, reflect.Slice:
+		return value.IsNil()
+	case reflect.Invalid, reflect.Bool,
+		reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
+		reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr,
+		reflect.Float32, reflect.Float64, reflect.Complex64, reflect.Complex128,
+		reflect.Array, reflect.String, reflect.Struct, reflect.UnsafePointer:
+		return false
+	}
+	return false
+}
+
 // Constructor provides dependency injection for the module.
 // This method replaces the default stores with injected dependencies if available.
 // If the service doesn't exist yet (e.g., in unit tests), it creates it.
@@ -210,14 +240,17 @@ func (m *Module) Constructor() modular.ModuleConstructor {
 	return func(app modular.Application, services map[string]any) (modular.Module, error) {
 		// Get user store (use injected if provided)
 		userStore := m.defaultUserStore()
+		var namedUserStore UserStore
 		if us, ok := services["user_store"]; ok {
 			if m.snapshotUserStore != nil {
 				configured, ok := us.(*MemoryUserStore)
 				if !ok || configured != m.snapshotUserStore {
 					return nil, ErrSnapshotUserStoreConflict
 				}
-			} else if userStoreImpl, ok := us.(UserStore); ok {
+				namedUserStore = configured
+			} else if userStoreImpl, ok := us.(UserStore); ok && !namedStoreIsNil(userStoreImpl) {
 				userStore = userStoreImpl
+				namedUserStore = userStoreImpl
 			} else {
 				return nil, ErrUserStoreNotInterface
 			}
@@ -225,17 +258,23 @@ func (m *Module) Constructor() modular.ModuleConstructor {
 
 		// Get session store (use injected if provided)
 		var sessionStore SessionStore = NewMemorySessionStore() // default
+		var namedSessionStore SessionStore
 		if ss, ok := services["session_store"]; ok {
-			if sessionStoreImpl, ok := ss.(SessionStore); ok {
+			if sessionStoreImpl, ok := ss.(SessionStore); ok && !namedStoreIsNil(sessionStoreImpl) {
 				sessionStore = sessionStoreImpl
+				namedSessionStore = sessionStoreImpl
 			} else {
 				return nil, ErrSessionStoreNotInterface
 			}
 		}
 
-		// Create or recreate the auth service with the appropriate stores
-		// This handles both the case where Init() already created a service (normal flow)
-		// and the case where the constructor is called directly (unit tests)
+		// Commit both named selections only after all dependency checks. A
+		// subsequent successful constructor without a name clears that selection.
+		m.namedUserStore = namedUserStore
+		m.namedSessionStore = namedSessionStore
+
+		// Create or recreate the auth service with the appropriate stores for
+		// direct constructor callers as well as the framework lifecycle.
 		if m.config != nil {
 			m.service = NewService(m.config, userStore, sessionStore)
 		} else {
