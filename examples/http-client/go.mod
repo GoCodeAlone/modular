@@ -5,7 +5,7 @@ go 1.26
 toolchain go1.26.0
 
 require (
-	github.com/GoCodeAlone/modular v1.14.0
+	github.com/GoCodeAlone/modular v1.15.0
 	github.com/GoCodeAlone/modular/modules/reverseproxy v1.1.0
 	github.com/stretchr/testify v1.12.1
 )

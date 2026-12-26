@@ -1,7 +1,7 @@
 github.com/BurntSushi/toml v1.6.0 h1:dRaEfpa2VI55EwlIW72hMRHdWouJeRF7TPYhI+AUQjk=
 github.com/BurntSushi/toml v1.6.0/go.mod h1:ukJfTF/6rtPPRCnwkur4qwRxa8vTRFBF0uk2lLoLwho=
-github.com/GoCodeAlone/modular v1.14.0 h1:3rl+e+mWjx9deMQf5Zqa2ereLXVJmzicmX4toam8dXY=
-github.com/GoCodeAlone/modular v1.14.0/go.mod h1:vGnvpIQpJ010NNjZPH4o5COJVkAViMwkvv6TVD/fPBI=
+github.com/GoCodeAlone/modular v1.15.0 h1:WsJ7VztlZfHcNGEEl6tAWIsRIvnQzbG6m3SuQpmXVZo=
+github.com/GoCodeAlone/modular v1.15.0/go.mod h1:vGnvpIQpJ010NNjZPH4o5COJVkAViMwkvv6TVD/fPBI=
 github.com/alicebob/miniredis/v2 v2.35.0 h1:QwLphYqCEAo1eu1TqPRN2jgVMPBweeQcR21jeqDCONI=
 github.com/alicebob/miniredis/v2 v2.35.0/go.mod h1:TcL7YfarKPGDAthEtl5NBeHZfeUQj6OXMm/+iu5cLMM=
 github.com/bsm/ginkgo/v2 v2.12.0 h1:Ny8MWAHyOepLGlLKYmXG4IEkioBysk6GpaRTLC8zwWs=
