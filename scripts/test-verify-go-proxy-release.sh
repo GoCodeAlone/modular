@@ -42,8 +42,21 @@ case "$4" in
         mod=$MODULE; [[ $CASE != wrong_manifest_module ]] || mod=example.invalid/wrong
         content=$(printf 'module %s\n\ngo 1.26\n' "$mod" | base64 | tr -d '\n')
         size=$(printf 'module %s\n\ngo 1.26\n' "$mod" | wc -c | tr -d ' ')
+        blob=$(printf 'module %s\n\ngo 1.26\n' "$mod" | git hash-object --stdin)
         path=$MANIFEST; [[ $CASE != wrong_manifest_path ]] || path=other/go.mod
-        jq -n --arg path "$path" --arg content "$content" --argjson size "$size" '{path:$path,type:"file",encoding:"base64",content:$content,size:$size}' ;;
+        case "$CASE" in
+            wrapped_manifest) content=$(printf '%s' "$content" | fold -w60)$'\n' ;;
+            wrapped_no_final_lf) content=$(printf '%s' "$content" | fold -w60) ;;
+            wrong_wrap) content=$(printf '%s' "$content" | fold -w56)$'\n' ;;
+            internal_blank) content=$(printf '%s' "$content" | fold -w60 | sed '1G')$'\n' ;;
+            invalid_space) content="$content " ;;
+            invalid_cr) content=$(printf '%s' "$content" | fold -w60)$'\r\n' ;;
+            invalid_padding) content="$content=" ;;
+            noncanonical_bits) content="${content%o=}p=" ;;
+            wrong_manifest_blob) blob=$BAD_SHA ;;
+            missing_manifest_blob) blob='' ;;
+        esac
+        jq -n --arg path "$path" --arg content "$content" --arg sha "$blob" --argjson size "$size" '{path:$path,type:"file",encoding:"base64",content:$content,size:$size,sha:$sha}' ;;
     *) exit 93;;
 esac
 MOCK
@@ -165,6 +178,9 @@ run_case invalid cmd/modcli/v2.0.0 1 0 0 0
 run_case invalid modcli/v1.1.0 1 0 0 0
 [[ ! -s "$CALLS" ]]
 run_case success modules/reverseproxy/v2.13.2 0 1 1 0
+run_case wrapped_manifest modules/reverseproxy/v2.13.2 0 1 1 0
+run_case wrapped_no_final_lf modules/reverseproxy/v2.13.2 0 1 1 0
+for case in wrong_wrap internal_blank invalid_space invalid_cr invalid_padding noncanonical_bits wrong_manifest_blob missing_manifest_blob; do run_case "$case" modules/reverseproxy/v2.13.2 1 0 0 0; done
 run_case rich_response modules/reverseproxy/v2.13.2 0 1 1 0
 for case in transient_404 transient_429 transient_503 transient_timeout; do run_case "$case" modules/reverseproxy/v2.13.2 0 2 1 1; done
 run_case pending modules/reverseproxy/v2.13.2 75 6 0 5
