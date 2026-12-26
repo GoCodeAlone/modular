@@ -362,6 +362,16 @@ type StdApplication struct {
 	dynamicReload       bool                      // Enable dynamic reload orchestrator
 	reloadOrchestrator  *ReloadOrchestrator       // Coordinates config reload across Reloadable modules
 	phaseChangeHook     func(old, new AppPhase)   // Optional hook called on phase transitions (used by ObservableApplication)
+
+	// Failed-start custody and lifecycle admission are independent of the public phase.
+	lifecycleMu                     sync.Mutex
+	lifecycleBusy, registrationOpen bool
+	moduleTokens                    map[string]uint64
+	nextModuleToken                 uint64
+	initializedCapture              map[string]lifecycleModuleOwner
+	initializedOwners               []lifecycleModuleOwner
+	initializedGraph                map[string][]string
+	failedStart                     *failedStartRecovery
 }
 
 // NewStdApplication creates a new application instance with the provided configuration and logger.
@@ -430,7 +440,7 @@ func (app *StdApplication) SvcRegistry() ServiceRegistry {
 
 // RegisterModule adds a module to the application
 func (app *StdApplication) RegisterModule(module Module) {
-	app.moduleRegistry[module.Name()] = module
+	app.registerModule(module)
 }
 
 // RegisterConfigSection registers a configuration section with the application
@@ -633,6 +643,7 @@ func (app *StdApplication) initModule(appToPass Application, moduleName string) 
 		return fmt.Errorf("module '%s' failed to initialize: %w", moduleName, err)
 	}
 
+	app.captureInitializedOwner(moduleName, module)
 	// Register provided services with explicit module association (no shared state).
 	if sa, ok := module.(ServiceAware); ok {
 		for _, svc := range sa.ProvidesServices() {
@@ -663,6 +674,13 @@ func (app *StdApplication) Init() error {
 
 // InitWithApp initializes the application with the provided modules, using appToPass as the application instance passed to modules
 func (app *StdApplication) InitWithApp(appToPass Application) error {
+	if err := app.beginLifecycle(false); err != nil {
+		return err
+	}
+	defer app.endLifecycle()
+	return app.initWithAppOwned(appToPass)
+}
+func (app *StdApplication) initWithAppOwned(appToPass Application) error {
 	// Make Init idempotent: if already initialized, skip re-initialization to avoid
 	// duplicate service registrations and other side effects. This supports tests
 	// and scenarios that may call Init more than once.
@@ -704,11 +722,13 @@ func (app *StdApplication) InitWithApp(appToPass Application) error {
 		if app.logger != nil {
 			app.logger.Debug("Executing config loaded hooks", "count", len(app.configLoadedHooks))
 		}
+		app.setRegistrationOpen(true)
 		for i, hook := range app.configLoadedHooks {
 			if err := hook(appToPass); err != nil {
 				errs = append(errs, fmt.Errorf("config loaded hook %d failed: %w", i, err))
 			}
 		}
+		app.setRegistrationOpen(false)
 		if app.logger != nil {
 			app.logger.Debug("Config loaded hooks executed successfully")
 		}
@@ -720,6 +740,8 @@ func (app *StdApplication) InitWithApp(appToPass Application) error {
 		errs = append(errs, fmt.Errorf("failed to resolve module dependencies: %w", err))
 	}
 
+	frozenGraph := detachedLifecycleGraph(depGraph)
+	app.initializedCapture = make(map[string]lifecycleModuleOwner, len(moduleOrder))
 	// Initialize modules in order
 	if app.parallelInit {
 		// Parallel init: group modules by topological depth and init each level concurrently
@@ -783,6 +805,7 @@ func (app *StdApplication) InitWithApp(appToPass Application) error {
 
 	// Mark as initialized only after completing Init flow
 	if len(errs) == 0 {
+		app.freezeInitializedOwners(moduleOrder, frozenGraph)
 		app.initialized = true
 		app.setPhase(PhaseInitialized)
 	}
@@ -822,6 +845,13 @@ func (app *StdApplication) initTenantConfigurations() error {
 
 // Start starts the application
 func (app *StdApplication) Start() error {
+	if err := app.beginLifecycle(false); err != nil {
+		return err
+	}
+	defer app.endLifecycle()
+	return app.startOwned()
+}
+func (app *StdApplication) startOwned() error {
 	app.setPhase(PhaseStarting)
 
 	// Record the start time
@@ -832,23 +862,36 @@ func (app *StdApplication) Start() error {
 	app.ctx = ctx
 	app.cancel = cancel
 
-	// Start modules in dependency order
-	modules, _, err := app.resolveDependencies()
+	// Start modules in dependency order. An initialized generation has
+	// already bound the actual post-injection owners and graph.
+	modules, graph, err := app.resolveDependencies()
 	if err != nil {
-		return err
+		return app.recoverFailedStart(err, nil, nil)
 	}
-
-	for _, name := range modules {
-		module := app.moduleRegistry[name]
-		startableModule, ok := module.(Startable)
+	var owners []lifecycleModuleOwner
+	if app.initialized {
+		if !app.initializedGraphMatches(graph) {
+			return app.recoverFailedStart(errStartupGraphDrift, nil, nil)
+		}
+		owners = app.initializedOwners
+	} else {
+		for _, name := range modules {
+			owners = append(owners, lifecycleModuleOwner{name: name, module: app.moduleRegistry[name]})
+		}
+	}
+	var attempted, started []lifecycleModuleOwner
+	for _, owner := range owners {
+		startableModule, ok := owner.module.(Startable)
 		if !ok {
-			app.logger.Debug("Module does not implement Startable, skipping", "module", name)
+			app.logger.Debug("Module does not implement Startable, skipping", "module", owner.name)
 			continue
 		}
-		app.logger.Info("Starting module", "module", name)
+		app.logger.Info("Starting module", "module", owner.name)
+		attempted = append(attempted, owner)
 		if err := startableModule.Start(ctx); err != nil {
-			return fmt.Errorf("failed to start module %s: %w", name, err)
+			return app.recoverFailedStart(fmt.Errorf("failed to start module %s: %w", owner.name, err), attempted, started)
 		}
+		started = append(started, owner)
 	}
 
 	if app.reloadOrchestrator != nil {
@@ -861,6 +904,13 @@ func (app *StdApplication) Start() error {
 
 // Stop stops the application
 func (app *StdApplication) Stop() error {
+	if err := app.beginLifecycle(true); err != nil {
+		return err
+	}
+	defer app.endLifecycle()
+	if app.failedStart != nil {
+		return app.resumeFailedStartCleanup()
+	}
 	if app.reloadOrchestrator != nil {
 		app.reloadOrchestrator.Stop()
 	}
@@ -935,13 +985,19 @@ func (app *StdApplication) RequestReload(ctx context.Context, trigger ReloadTrig
 
 // Run starts the application and blocks until termination
 func (app *StdApplication) Run() error {
-	// Initialize
-	if err := app.Init(); err != nil {
+	if err := app.beginLifecycle(false); err != nil {
 		return err
 	}
-
-	// Start all modules
-	if err := app.Start(); err != nil {
+	// Keep initialization and startup under one admission. Release it
+	// before waiting for the ordinary shutdown signal.
+	err := func() error {
+		defer app.endLifecycle()
+		if err := app.initWithAppOwned(app); err != nil {
+			return err
+		}
+		return app.startOwned()
+	}()
+	if err != nil {
 		return err
 	}
 
@@ -1279,7 +1335,7 @@ func (app *StdApplication) resolveDependencies() ([]string, map[string][]string,
 			continue
 		}
 		deps := module.(DependencyAware).Dependencies()
-		graph[name] = deps
+		graph[name] = slices.Clone(deps)
 
 		// Track module-level dependency edges
 		for _, dep := range deps {

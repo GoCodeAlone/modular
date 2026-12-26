@@ -172,7 +172,9 @@ func (app *ObservableApplication) GetObservers() []ObserverInfo {
 
 // RegisterModule registers a module and emits CloudEvent
 func (app *ObservableApplication) RegisterModule(module Module) {
-	app.StdApplication.RegisterModule(module)
+	if !app.registerModule(module) {
+		return
+	}
 
 	// Emit synchronously so tests observing immediate module registration are reliable.
 	ctx := WithSynchronousNotification(context.Background())
@@ -200,6 +202,10 @@ func (app *ObservableApplication) RegisterService(name string, service any) erro
 
 // Init initializes the application and emits lifecycle events
 func (app *ObservableApplication) Init() error {
+	if err := app.beginLifecycle(false); err != nil {
+		return err
+	}
+	defer app.endLifecycle()
 	ctx := context.Background()
 
 	app.logger.Debug("ObservableApplication initializing", "modules", len(app.moduleRegistry))
@@ -230,7 +236,7 @@ func (app *ObservableApplication) Init() error {
 	app.logger.Debug("ObservableApplication finished registering observers")
 
 	app.logger.Debug("ObservableApplication initializing modules with observable application instance")
-	err := app.InitWithApp(app)
+	err := app.initWithAppOwned(app)
 	if err != nil {
 		failureEvt := NewModuleLifecycleEvent("application", "application", "", "", "failed", map[string]any{"phase": "init", "error": err.Error()})
 		app.emitEvent(ctx, failureEvt)
