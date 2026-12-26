@@ -56,15 +56,68 @@ grep -Fq "needs.detect.outputs.core_pins_current == 'true'" .github/workflows/re
 # Execute the actual orchestrator core-detection shell block against an
 # isolated Git tag and stale/current module pin, not a simulated condition.
 python3 - "$root" "$tmp" <<'PYTEST'
-import os, pathlib, subprocess, sys, textwrap
+import os, pathlib, shutil, subprocess, sys, textwrap
 root, tmp = map(pathlib.Path, sys.argv[1:])
 workflow = (root / '.github/workflows/release-all.yml').read_text()
 block = textwrap.dedent(workflow.split('      - name: Detect core changes\n', 1)[1].split('        run: |\n', 1)[1].split('      - name: Detect module changes', 1)[0])
 repo = tmp / 'pin-test'; repo.mkdir(); (repo / 'modules/auth').mkdir(parents=True)
+helper = root/'scripts/detect-root-release-changes.sh'
+if helper.exists():
+    (repo/'scripts').mkdir(); shutil.copyfile(helper, repo/'scripts'/helper.name)
 def git(*args): subprocess.run(['git', *args], cwd=repo, check=True, capture_output=True)
 git('init', '-q'); git('config', 'user.email', 'test@example.invalid'); git('config', 'user.name', 'test'); (repo/'go.mod').write_text('module example.invalid/core\n'); pin = repo/'modules/auth/go.mod'; pin.write_text('module example.invalid/auth\nrequire github.com/GoCodeAlone/modular v1.2.2\n'); git('add', '.'); git('commit', '-qm', 'tagged core'); git('tag', 'v1.2.3')
 for version, expected in [('v1.2.2', 'false'), ('v1.2.3', 'true')]:
     pin.write_text('module example.invalid/auth\nrequire github.com/GoCodeAlone/modular ' + version + '\n'); out = tmp/'core-output'; out.write_text(''); proc = subprocess.run(['bash','-c',block], cwd=repo, env={**os.environ,'GITHUB_OUTPUT':str(out)}, capture_output=True, text=True); assert proc.returncode == 0, proc.stderr; assert 'core_changed=false' in out.read_text().splitlines(); assert 'core_pins_current='+expected in out.read_text().splitlines(); assert 'latest_core_tag=v1.2.3' in out.read_text().splitlines()
+# Exercise the actual core-detection block for independent Go module boundaries.
+# Each case commits to an isolated Git history; no synthetic release is created.
+cases = [
+    ('CLI-only', {'cmd/modcli/go.mod':'module example.invalid/cli\n', 'cmd/modcli/main.go':'package main\n'}, {'cmd/modcli/main.go':'package main\n// changed\n'}, False),
+    ('nested module manifest', {'tools/sdk/go.mod':'module example.invalid/sdk\n', 'tools/sdk/sdk.go':'package sdk\n'}, {'tools/sdk/go.mod':'module example.invalid/sdk\ngo 1.26\n'}, False),
+    ('nested module source', {'tools/sdk/go.mod':'module example.invalid/sdk\n', 'tools/sdk/sdk.go':'package sdk\n'}, {'tools/sdk/sdk.go':'package sdk\n// changed\n'}, False),
+    ('modules source', {'modules/cache/go.mod':'module example.invalid/cache\n', 'modules/cache/cache.go':'package cache\n'}, {'modules/cache/cache.go':'package cache\n// changed\n'}, False),
+    ('root manifest', {}, {'go.mod':'module example.invalid/core\ngo 1.26\n'}, True),
+    ('root package', {'internal/service/service.go':'package service\n'}, {'internal/service/service.go':'package service\n// changed\n'}, True),
+    ('mixed root and CLI', {'cmd/modcli/go.mod':'module example.invalid/cli\n', 'cmd/modcli/main.go':'package main\n', 'core.go':'package core\n'}, {'cmd/modcli/main.go':'package main\n// changed\n', 'core.go':'package core\n// changed\n'}, True),
+    ('test docs and lock only', {'core_test.go':'package core\n', 'README.md':'old\n', 'go.sum':'old\n'}, {'core_test.go':'package core\n// changed\n', 'README.md':'new\n', 'go.sum':'new\n'}, False),
+    ('new wholly nested module', {}, {'tools/new/go.mod':'module example.invalid/new\n', 'tools/new/new.go':'package newmodule\n'}, False),
+    ('removed wholly nested module', {'tools/old/go.mod':'module example.invalid/old\n', 'tools/old/old.go':'package old\n'}, {'tools/old/go.mod':None, 'tools/old/old.go':None}, False),
+    ('new boundary removes root package', {'tools/sdk/sdk.go':'package sdk\n'}, {'tools/sdk/go.mod':'module example.invalid/sdk\n'}, True),
+    ('removed boundary restores root package', {'tools/sdk/go.mod':'module example.invalid/sdk\n', 'tools/sdk/sdk.go':'package sdk\n'}, {'tools/sdk/go.mod':None}, True),
+]
+failures = []
+for index, (name, initial, changed, expected) in enumerate(cases):
+    case = tmp / ('boundary-' + str(index)); case.mkdir()
+    def case_git(*args): subprocess.run(['git', *args], cwd=case, check=True, capture_output=True)
+    def put(files):
+        for path, value in files.items():
+            dst = case / path
+            if value is None: dst.unlink()
+            else: dst.parent.mkdir(parents=True, exist_ok=True); dst.write_text(value)
+    case_git('init', '-q'); case_git('config', 'user.email', 'test@example.invalid'); case_git('config', 'user.name', 'test')
+    put({'go.mod':'module example.invalid/core\n', 'core.go':'package core\n', **initial})
+    helper = root/'scripts/detect-root-release-changes.sh'
+    if helper.exists():
+        (case/'scripts').mkdir(); shutil.copyfile(helper, case/'scripts'/helper.name)
+    case_git('add', '.'); case_git('commit', '-qm', 'initial'); case_git('tag', 'v1.2.3')
+    put(changed); case_git('add', '-A'); case_git('commit', '-qm', 'change')
+    out = tmp/'boundary-output'; out.write_text('')
+    proc = subprocess.run(['bash','-c',block], cwd=case, env={**os.environ,'GITHUB_OUTPUT':str(out)}, capture_output=True, text=True)
+    result = 'core_changed=' + ('true' if expected else 'false')
+    if proc.returncode or result not in out.read_text().splitlines(): failures.append((name, result, out.read_text(), proc.stderr))
+    else: print('PASS root boundary: ' + name)
+assert not failures, failures
+# Direct helper fail-closed controls: no tag means first meaningful release;
+# unknown revision or nonregular module boundary may not produce a Boolean.
+if helper.exists():
+    proc = subprocess.run(['bash', str(helper), '', 'HEAD'], cwd=case, capture_output=True, text=True)
+    assert proc.returncode == 0 and proc.stdout.strip() == 'true', proc.stderr
+    proc = subprocess.run(['bash', str(helper), 'does-not-exist', 'HEAD'], cwd=case, capture_output=True, text=True)
+    assert proc.returncode != 0 and not proc.stdout, proc.stdout
+    (case/'tools/bad').mkdir(); (case/'tools/bad/go.mod').symlink_to('../../go.mod')
+    case_git('add', '-A'); case_git('commit', '-qm', 'nonregular boundary')
+    proc = subprocess.run(['bash', str(helper), 'v1.2.3', 'HEAD'], cwd=case, capture_output=True, text=True)
+    assert proc.returncode != 0 and not proc.stdout, proc.stdout
+    print('PASS first-release and fail-closed boundary controls')
 # Assert the actual YAML resume route can only propose, not release.
 resume = workflow.split('  resume-core-bump:\n', 1)[1].split('  # Case 1:', 1)[0]
 assert "needs.detect.outputs.core_changed == 'false'" in resume
