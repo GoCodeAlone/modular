@@ -108,14 +108,15 @@ func (e *Extractor) ExtractFromDirectory(dir string) (*Contract, error) {
 // extractFromPackageInfo extracts contract from packages.Package
 func (e *Extractor) extractFromPackageInfo(pkg *packages.Package) (*Contract, error) {
 	contract := &Contract{
-		PackageName: pkg.Name,
-		ModulePath:  pkg.PkgPath,
-		Timestamp:   time.Now(),
-		Interfaces:  []InterfaceContract{},
-		Types:       []TypeContract{},
-		Functions:   []FunctionContract{},
-		Variables:   []VariableContract{},
-		Constants:   []ConstantContract{},
+		PackageName:       pkg.Name,
+		ExtractionProfile: fmt.Sprintf("go-types.v1;private=%t", e.IncludePrivate),
+		ModulePath:        pkg.PkgPath,
+		Timestamp:         time.Now(),
+		Interfaces:        []InterfaceContract{},
+		Types:             []TypeContract{},
+		Functions:         []FunctionContract{},
+		Variables:         []VariableContract{},
+		Constants:         []ConstantContract{},
 	}
 
 	// Process all objects in the package scope
@@ -149,13 +150,47 @@ func (e *Extractor) extractFromPackageInfo(pkg *packages.Package) (*Contract, er
 // extractFromAST extracts contract from AST (used for directory parsing)
 func (e *Extractor) extractFromAST(pkg *ast.Package, fset *token.FileSet) (*Contract, error) {
 	contract := &Contract{
-		PackageName: pkg.Name,
-		Timestamp:   time.Now(),
-		Interfaces:  []InterfaceContract{},
-		Types:       []TypeContract{},
-		Functions:   []FunctionContract{},
-		Variables:   []VariableContract{},
-		Constants:   []ConstantContract{},
+		PackageName:       pkg.Name,
+		ExtractionProfile: fmt.Sprintf("ast-directory.v2;private=%t;tests=%t", e.IncludePrivate, e.IncludeTests),
+		Timestamp:         time.Now(),
+		Interfaces:        []InterfaceContract{},
+		Types:             []TypeContract{},
+		Functions:         []FunctionContract{},
+		Variables:         []VariableContract{},
+		Constants:         []ConstantContract{},
+	}
+
+	// Enumerate actual package-level declarations before go/doc can associate
+	// constructors with a returned type (or omit private declarations). Each
+	// logical function contributes once; receiver methods are handled separately.
+	// ParseDir sees mutually exclusive platform files as well. Coalesce equivalent
+	// signatures in stable source-file/position order; a differing declaration
+	// requires a selected-build typed extraction, not an arbitrary winner.
+	files := make([]string, 0, len(pkg.Files))
+	for name := range pkg.Files {
+		files = append(files, name)
+	}
+	sort.Strings(files)
+	seen := make(map[string]FunctionContract)
+	differ := NewDiffer()
+	for _, name := range files {
+		for _, decl := range pkg.Files[name].Decls {
+			fn, ok := decl.(*ast.FuncDecl)
+			if !ok || fn.Recv != nil || fn.Name.Name == "init" || fn.Name.Name == "_" || (!e.IncludePrivate && !ast.IsExported(fn.Name.Name)) {
+				continue
+			}
+			function := e.extractFunctionFromDoc(&doc.Func{
+				Name: fn.Name.Name, Doc: fn.Doc.Text(), Decl: fn,
+			}, fset)
+			if existing, ok := seen[function.Name]; ok {
+				if !differ.functionSignaturesEqual(existing, function) {
+					return nil, fmt.Errorf("ambiguous package function %q has differing directory signatures; use package extraction for the selected build", function.Name)
+				}
+				continue
+			}
+			seen[function.Name] = function
+			contract.Functions = append(contract.Functions, function)
+		}
 	}
 
 	// Create a doc.Package to get documentation
@@ -182,16 +217,6 @@ func (e *Extractor) extractFromAST(pkg *ast.Package, fset *token.FileSet) (*Cont
 		} else {
 			contract.Types = append(contract.Types, typeContract)
 		}
-	}
-
-	// Extract functions
-	for _, f := range docPkg.Funcs {
-		if !e.IncludePrivate && !ast.IsExported(f.Name) {
-			continue
-		}
-
-		funcContract := e.extractFunctionFromDoc(f, fset)
-		contract.Functions = append(contract.Functions, funcContract)
 	}
 
 	// Extract variables and constants
@@ -426,17 +451,13 @@ func (e *Extractor) extractFunctionFromDoc(f *doc.Func, fset *token.FileSet) Fun
 }
 
 func (e *Extractor) isInterface(t *doc.Type) bool {
-	// Simple check - in a full implementation, you'd parse the type spec
-	return strings.Contains(t.Doc, "interface") ||
-		(t.Decl != nil && e.isInterfaceDecl(t.Decl))
-}
-
-func (e *Extractor) isInterfaceDecl(decl *ast.GenDecl) bool {
-	for _, spec := range decl.Specs {
-		if typeSpec, ok := spec.(*ast.TypeSpec); ok {
-			if _, ok := typeSpec.Type.(*ast.InterfaceType); ok {
-				return true
-			}
+	if t.Decl == nil {
+		return false
+	}
+	for _, spec := range t.Decl.Specs {
+		if typeSpec, ok := spec.(*ast.TypeSpec); ok && typeSpec.Name.Name == t.Name {
+			_, isInterface := typeSpec.Type.(*ast.InterfaceType)
+			return isInterface
 		}
 	}
 	return false

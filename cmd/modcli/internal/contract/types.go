@@ -8,15 +8,16 @@ import (
 
 // Contract represents the API contract of a Go package or module
 type Contract struct {
-	PackageName string              `json:"package_name"`
-	ModulePath  string              `json:"module_path,omitempty"`
-	Version     string              `json:"version,omitempty"`
-	Timestamp   time.Time           `json:"timestamp"`
-	Interfaces  []InterfaceContract `json:"interfaces,omitempty"`
-	Types       []TypeContract      `json:"types,omitempty"`
-	Functions   []FunctionContract  `json:"functions,omitempty"`
-	Variables   []VariableContract  `json:"variables,omitempty"`
-	Constants   []ConstantContract  `json:"constants,omitempty"`
+	PackageName       string              `json:"package_name"`
+	ModulePath        string              `json:"module_path,omitempty"`
+	ExtractionProfile string              `json:"extraction_profile,omitempty"`
+	Version           string              `json:"version,omitempty"`
+	Timestamp         time.Time           `json:"timestamp"`
+	Interfaces        []InterfaceContract `json:"interfaces,omitempty"`
+	Types             []TypeContract      `json:"types,omitempty"`
+	Functions         []FunctionContract  `json:"functions,omitempty"`
+	Variables         []VariableContract  `json:"variables,omitempty"`
+	Constants         []ConstantContract  `json:"constants,omitempty"`
 }
 
 // InterfaceContract represents an interface definition
