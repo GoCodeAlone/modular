@@ -5,7 +5,7 @@ go 1.26
 toolchain go1.26.0
 
 require (
-	github.com/GoCodeAlone/modular v1.13.7
+	github.com/GoCodeAlone/modular v1.14.0
 	github.com/cloudevents/sdk-go/v2 v2.16.2
 	github.com/cucumber/godog v0.16.0
 	github.com/santhosh-tekuri/jsonschema/v6 v6.0.1
