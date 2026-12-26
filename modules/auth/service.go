@@ -214,8 +214,18 @@ func (s *Service) ValidateToken(tokenString string) (*Claims, error) {
 		}
 	}
 
-	issuedAt := time.Unix(int64(claims["iat"].(float64)), 0)
-	expiresAt := time.Unix(int64(claims["exp"].(float64)), 0)
+	// The JWT parser permits some absent/non-numeric claims unless required by
+	// its options (notably iat). Reject them instead of panicking or converting
+	// an out-of-range JSON number to an implementation-dependent Unix timestamp.
+	issuedAtSeconds, issuedAtOK := claims["iat"].(float64)
+	expiresAtSeconds, expiresAtOK := claims["exp"].(float64)
+	if !issuedAtOK || !expiresAtOK ||
+		!(issuedAtSeconds >= -1<<63 && issuedAtSeconds < 1<<63) ||
+		!(expiresAtSeconds >= -1<<63 && expiresAtSeconds < 1<<63) {
+		return nil, ErrTokenMalformed
+	}
+	issuedAt := time.Unix(int64(issuedAtSeconds), 0)
+	expiresAt := time.Unix(int64(expiresAtSeconds), 0)
 
 	// Extract custom claims
 	custom := make(map[string]interface{})
