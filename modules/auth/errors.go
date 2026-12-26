@@ -24,6 +24,16 @@ var (
 	ErrNoSubjectForEventEmission         = errors.New("no subject available for event emission")
 )
 
+// ErrInvalidUserMetadata rejects metadata that cannot be safely detached.
+var ErrInvalidUserMetadata = errors.New("invalid user metadata snapshot")
+
+// ErrSnapshotUserStoreRequired indicates that the explicit module factory
+// requires a store constructed in snapshot mode.
+var ErrSnapshotUserStoreRequired = errors.New("snapshot user store required")
+
+// ErrSnapshotUserStoreConflict denies contradictory explicit and named stores.
+var ErrSnapshotUserStoreConflict = errors.New("conflicting snapshot user store")
+
 // UserInfoError represents an error from user info API calls
 type UserInfoError struct {
 	StatusCode int

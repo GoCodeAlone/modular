@@ -213,6 +213,61 @@ app.RegisterService("user_store", &DatabaseUserStore{db: db})
 app.RegisterService("session_store", &RedisSessionStore{client: redisClient})
 ```
 
+### Opt in to owned in-memory user snapshots
+
+For new applications that use the in-memory store, prefer the explicit
+snapshot-ownership constructor. Pass the store to the explicit module factory
+before app initialization, or pass it directly to `NewService`:
+
+```go
+store := auth.NewSnapshotMemoryUserStore()
+authModule, err := auth.NewModuleWithSnapshotUserStore(store)
+if err != nil {
+    return err
+}
+app.RegisterModule(authModule)
+```
+
+The explicit factory retains the same store through both framework lifecycle
+phases. It rejects nil/legacy stores (`ErrSnapshotUserStoreRequired`) and a
+contradictory named `user_store` (`ErrSnapshotUserStoreConflict`). No named
+registration is necessary. The existing generic named dependency path can be
+recreated by module initialization after service injection; that older
+lifecycle behavior is not changed by this opt-in. Use the explicit factory for
+this migration rather than relying on a named registration alone.
+
+The opt-in store detaches records on create, update, and both retrieval
+methods, including role/permission slices, last-login time, and supported
+nested metadata. Updating a returned record or the original input does not
+write to the store; call `UpdateUser` explicitly. A successful create/update
+still writes the usual timestamps back to the caller. Concurrent updates
+cannot commit the same exact email to different stored IDs. Email comparison
+remains exact (case and empty-string semantics unchanged). Rejected metadata
+or duplicate-email updates leave the caller timestamps and stored records
+unchanged.
+
+Metadata supports bounded, conventional typed Go value trees (scalars,
+`time.Time`, interfaces, value-only map keys, slices including named byte
+slices, arrays, pointers, exported-field structs). Typed nil and empty values
+are preserved. Cycles, funcs/chans/unsafe pointers, reference map keys,
+noncopyable private-field structures and over-budget values return the
+redacted `ErrInvalidUserMetadata`. Convert opaque metadata into owned
+serializable values before opting in; copy identity, slice capacity and
+shared descendant identity are not preserved. Do not mutate input while a
+create or update call is executing. The limits constrain traversal and
+estimated typed storage, not exact process heap size.
+
+**Migration:** `NewMemoryUserStore`, `NewModule` defaults, zero values and
+existing YAML configuration retain their v1 behavior; there is no silent
+switch to snapshot ownership. The legacy store exposes caller-owned records
+and historically permitted duplicate-email updates. Inventory any reliance
+on these behaviors, migrate metadata explicitly, and use a fresh opted-in
+store populated via normal create/update calls with unique emails. There is
+no in-place upgrade or automatic migration. Ordinary concurrent updates may
+still linearize from an earlier snapshot; this is not optimistic locking,
+transactional compare-and-swap, or revocation of already issued tokens. A
+future default switch would require a separately reviewed versioned migration.
+
 ## API Reference
 
 ### AuthService Interface
