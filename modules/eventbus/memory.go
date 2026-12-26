@@ -3,6 +3,7 @@ package eventbus
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"sync"
 	"sync/atomic"
@@ -182,7 +183,7 @@ func (m *MemoryEventBus) startGeneration(ctx context.Context, cleanupRetention f
 	// Creating a child can call caller-owned context methods; never do that
 	// under the lifecycle lock. Revalidate generation before installing it.
 	if err := ctx.Err(); err != nil {
-		return err
+		return fmt.Errorf("%w", err)
 	}
 	genCtx, cancel := context.WithCancel(ctx) //nolint:gosec // G118: retained generation cancel is stored on admission and called by Stop
 	m.lifecycleMu.Lock()
@@ -203,7 +204,7 @@ func (m *MemoryEventBus) startGeneration(ctx context.Context, cleanupRetention f
 	if err := genCtx.Err(); err != nil {
 		m.lifecycleMu.Unlock()
 		cancel()
-		return err
+		return fmt.Errorf("%w", err)
 	}
 	defer m.lifecycleMu.Unlock()
 	m.ctx, m.cancel = genCtx, cancel
@@ -217,7 +218,7 @@ func (m *MemoryEventBus) startGeneration(ctx context.Context, cleanupRetention f
 	// The timer loop is a generation-owned worker, joined before restart.
 	m.retentionTimer = time.NewTimer(24 * time.Hour)
 	m.wg.Add(1)
-	go m.retentionLoop(m.ctx, m.retentionTimer, cleanupRetention)
+	go m.retentionLoop(genCtx, m.retentionTimer, cleanupRetention)
 	m.isStarted.Store(true)
 	return nil
 }
@@ -320,7 +321,7 @@ func (m *MemoryEventBus) runningGeneration() (uint64, error) {
 
 func canceledCaller(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
-		return err
+		return fmt.Errorf("%w", err)
 	}
 	return context.Canceled // defensively fail closed for a closed Done channel
 }
