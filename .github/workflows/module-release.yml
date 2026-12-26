@@ -176,16 +176,17 @@ jobs:
             echo "ERROR: Failed to extract current contract for ${MODULE}"
             exit 1
           fi
+          test -s artifacts/contracts/current/${MODULE}.json
           echo "✓ Current contract extracted successfully"
 
           # Extract previous contract if tag exists
           if [ -n "$PREV_CONTRACT_REF" ]; then
             echo "Extracting previous contract from ${PREV_CONTRACT_REF}..."
             TMPDIR=$(mktemp -d)
-            trap "rm -rf '$TMPDIR'" EXIT
+            trap 'rm -rf -- "$TMPDIR"' EXIT
 
             # Extract source from previous tag
-            git archive $PREV_CONTRACT_REF | tar -x -C "$TMPDIR"
+            git archive "$PREV_CONTRACT_REF" | tar -x -C "$TMPDIR"
 
             # Copy current modcli binary to temp dir
             mkdir -p "$TMPDIR/cmd/modcli" && cp cmd/modcli/modcli "$TMPDIR/cmd/modcli/modcli"
@@ -195,33 +196,24 @@ jobs:
               mv "$TMPDIR/prev-contract.json" artifacts/contracts/prev/${MODULE}.json
               echo "✓ Previous contract extracted from $PREV_CONTRACT_REF"
             else
-              echo "⚠ WARNING: Failed to extract contract from $PREV_CONTRACT_REF - treating as new module"
+              echo "ERROR: Failed to extract contract from existing tag $PREV_CONTRACT_REF" >&2
+              exit 1
             fi
           fi
 
           CHANGE_CLASS="none"
           DIFF_MD_PATH="artifacts/diffs/${MODULE}.md"
+          DIFF_JSON_PATH="artifacts/diffs/${MODULE}.json"
 
-          if [ -f artifacts/contracts/prev/${MODULE}.json ] && [ -f artifacts/contracts/current/${MODULE}.json ]; then
-            echo "Comparing contracts..."
-            if ./cmd/modcli/modcli contract compare artifacts/contracts/prev/${MODULE}.json artifacts/contracts/current/${MODULE}.json -o artifacts/diffs/${MODULE}.json --format=markdown > "$DIFF_MD_PATH" 2>&1; then
-              if [ -s "$DIFF_MD_PATH" ]; then
-                echo "✓ Additive changes detected (non-breaking)"
-                CHANGE_CLASS="minor"
-              else
-                echo "✓ No API changes detected"
-                CHANGE_CLASS="none"
-              fi
-            else
-              echo "⚠ Breaking changes detected!"
-              echo "Diff output:"
-              cat "$DIFF_MD_PATH" || true
-              CHANGE_CLASS="major"
-              [ -s "$DIFF_MD_PATH" ] || echo "⚠️ Breaking changes detected but diff unavailable" > "$DIFF_MD_PATH"
-            fi
+          if [ -n "$PREV_CONTRACT_REF" ]; then
+            classification=$(bash scripts/classify-release-contract.sh ./cmd/modcli/modcli \
+              artifacts/contracts/prev/"${MODULE}".json artifacts/contracts/current/"${MODULE}".json "$DIFF_JSON_PATH" "$DIFF_MD_PATH")
+            IFS=$'\t' read -r CHANGE_CLASS BREAKING ADDITIONS MODIFICATIONS <<< "$classification"
+            echo "Contract changes: $BREAKING breaking, $ADDITIONS additions, $MODIFICATIONS modifications"
           else
-            # No previous contract - check if current has content
-            if [ -f artifacts/contracts/current/${MODULE}.json ] && [ $(wc -c < artifacts/contracts/current/${MODULE}.json) -gt 20 ]; then
+            # Keep the existing initial-release policy; an existing tag with
+            # unreadable contract evidence must never enter this branch.
+            if [ $(wc -c < artifacts/contracts/current/${MODULE}.json) -gt 20 ]; then
               echo "✓ No previous contract found - treating as initial public API"
               CHANGE_CLASS="minor"
             else
