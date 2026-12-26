@@ -9,7 +9,7 @@ replace github.com/GoCodeAlone/modular => ../../
 replace github.com/GoCodeAlone/modular/modules/eventbus => ../../modules/eventbus
 
 require (
-	github.com/GoCodeAlone/modular v1.15.0
+	github.com/GoCodeAlone/modular v1.15.1
 	github.com/GoCodeAlone/modular/modules/eventbus v1.7.0
 )
 

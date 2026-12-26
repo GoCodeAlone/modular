@@ -5,7 +5,7 @@ go 1.26
 // retract (from old module path) v1.0.0
 
 require (
-	github.com/GoCodeAlone/modular v1.15.0
+	github.com/GoCodeAlone/modular v1.15.1
 	github.com/cloudevents/sdk-go/v2 v2.16.2
 	github.com/cucumber/godog v0.16.0
 	github.com/go-chi/chi/v5 v5.5.0

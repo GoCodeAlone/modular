@@ -3,7 +3,7 @@ module github.com/GoCodeAlone/modular/modules/letsencrypt
 go 1.26.0
 
 require (
-	github.com/GoCodeAlone/modular v1.15.0
+	github.com/GoCodeAlone/modular v1.15.1
 	github.com/cloudevents/sdk-go/v2 v2.16.2
 	github.com/cucumber/godog v0.16.0
 	github.com/go-acme/lego/v4 v4.34.0
