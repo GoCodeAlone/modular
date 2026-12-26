@@ -140,7 +140,7 @@ type Scheduler struct {
 	wg             sync.WaitGroup
 	isStarted      atomic.Bool
 	schedulerMutex sync.Mutex
-	stopDone       chan struct{}
+	stopDone       <-chan struct{}
 	stateMu        sync.Mutex // serializes this scheduler's queue, claims and cancellation
 	queued         map[string]bool
 	active         map[string]context.CancelFunc
@@ -294,6 +294,23 @@ func (s *Scheduler) Start(ctx context.Context) error {
 	return nil
 }
 
+// beginStopGeneration creates the scheduler-owned drain receipt. Unlike the
+// caller's Stop context, cron's completion and the worker wait group must
+// remain authoritative after a caller times out and retries Stop.
+func (s *Scheduler) beginStopGeneration() <-chan struct{} {
+	if s.cancel != nil {
+		s.cancel()
+	}
+	cronDone := s.cronScheduler.Stop().Done()
+	done := make(chan struct{})
+	go func() {
+		<-cronDone
+		s.wg.Wait()
+		close(done)
+	}()
+	return done
+}
+
 // Stop stops the scheduler
 func (s *Scheduler) Stop(ctx context.Context) error {
 	s.schedulerMutex.Lock()
@@ -308,17 +325,7 @@ func (s *Scheduler) Stop(ctx context.Context) error {
 	}
 
 	if s.stopDone == nil {
-		if s.cancel != nil {
-			s.cancel()
-		}
-		cronCtx := s.cronScheduler.Stop()
-		done := make(chan struct{})
-		s.stopDone = done
-		go func() {
-			<-cronCtx.Done()
-			s.wg.Wait()
-			close(done)
-		}()
+		s.stopDone = s.beginStopGeneration()
 	}
 	// Both cron callbacks and workers must finish before a new generation
 	// can replace the context or queue. A timed-out stop remains stopping.

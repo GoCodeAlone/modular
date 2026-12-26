@@ -666,3 +666,50 @@ func TestStateAuthorityCancellationReadbackError(t *testing.T) {
 	cancel()
 	require.ErrorIs(t, executeJobCallback(ctx, func(context.Context) error { t.Fatal("cancelled callback executed"); return nil }), context.Canceled)
 }
+
+func TestStateAuthorityCronDrainOutlivesStopCaller(t *testing.T) {
+	s := NewScheduler(NewMemoryJobStore(time.Hour), WithWorkerCount(1), WithCheckInterval(time.Hour), WithLogger(&mockLogger{}))
+	entered, release := make(chan struct{}), make(chan struct{})
+	var enteredOnce atomic.Bool
+	entry, err := s.cronScheduler.AddFunc("@every 1s", func() {
+		if enteredOnce.CompareAndSwap(false, true) {
+			close(entered)
+		}
+		<-release
+	})
+	require.NoError(t, err)
+	require.NoError(t, s.Start(context.Background()))
+	defer func() {
+		select {
+		case <-release:
+		default:
+			close(release)
+		}
+		stopCtx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		_ = s.Stop(stopCtx)
+	}()
+	select {
+	case <-entered:
+	case <-time.After(3 * time.Second):
+		t.Fatal("cron callback did not enter")
+	}
+	stopCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	require.ErrorIs(t, s.Stop(stopCtx), ErrSchedulerShutdownTimeout)
+	require.ErrorIs(t, s.Start(context.Background()), ErrSchedulerShutdownTimeout)
+	select {
+	case <-s.stopDone:
+		t.Fatal("cron drain receipt closed before callback actually exited")
+	default:
+	}
+	close(release)
+	select {
+	case <-s.stopDone:
+	case <-time.After(time.Second):
+		t.Fatal("cron drain receipt did not close after callback exited")
+	}
+	s.cronScheduler.Remove(entry)
+	require.NoError(t, s.Stop(context.Background()))
+	require.NoError(t, s.Start(context.Background()))
+}
