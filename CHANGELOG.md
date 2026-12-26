@@ -10,6 +10,8 @@ has its own versioning tag (e.g. `modules/auth/v1.16.0`). The core `modular`
 package follows its own `vN.M.P` tag stream.
 
 ## [Unreleased]
+### Changed
+- Failed `Start` now cancels its generation and owns bounded cleanup; unresolved cleanup is retained, errors are joined, and callers must construct a fresh instance after confirmed release. Incompatible lifecycle change; requires a major-version release or explicitly approved compatibility path and downstream qualification. See README failed startup recovery.
 ### Added
 - Initial CHANGELOG + CONTRIBUTING (QoL sweep follow-up).
 

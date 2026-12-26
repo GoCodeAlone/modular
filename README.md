@@ -590,6 +590,45 @@ configLoader := modular.NewFileBasedTenantConfigLoader(modular.TenantConfigParam
 app.RegisterService("tenantConfigLoader", configLoader)
 ```
 
+## Failed startup recovery
+
+`Start` (including startup through `Run`) owns one automatic cleanup pass when
+startup returns an error. After successful `Init`, recovery uses the frozen
+initialized module instances and dependency order, not a later registry or
+changed graph. The failed starter and unreached initialized stoppable owners
+are included; only successful starters are drained. A legacy direct `Start`
+without `Init` owns only the attempted starter prefix on failure.
+
+The original startup error is preserved along with ordered cleanup errors.
+The application cancels the failed generation and refuses another `Init`,
+`Start` or `Run` on that instance. Callers must retain the failed application
+and may call `Stop` to observe or finish outstanding cleanup. A successful
+cleanup is idempotent; only after confirmed release construct a **fresh**
+application with fresh module instances. A deadline or unknown cleanup outcome
+never guarantees release, and a callback that outlives its budget is retained
+without overlapping another cleanup callback. Unknown release requires
+reconciliation; the existing `PhaseStopped` is emitted only on confirmed cleanup.
+
+Modules should make `Stop` safe after `Init` alone and after partial `Start`.
+Only implement `FailedStartStopRetrySafe` or `FailedStartDrainRetrySafe` if that
+specific operation can be safely repeated after a known completed error, even
+when prerequisites have already been released. The marker is not a runtime
+callback or a retry authorization for ambiguous results, including errors
+wrapping context cancellation or deadline expiration from the callback itself.
+A successful starter with only PreStop can establish release by its confirmed
+successful drain; a failed starter without Stop has no such drain authority.
+A failed startup with no declared cleanup cannot infer release from context
+cancellation. Ordinary
+successful start/stop behavior is unchanged; this recovery contract does not
+change the separate handling of a failed Init.
+
+**Migration:** Earlier callers could retry failed `Start` on the same instance
+or expect only the last `Stop` error. This behavior is no longer supported for
+a failed-start generation. This incompatible lifecycle behavior requires a
+major-version release or an explicitly approved compatibility path, plus
+qualification of downstream reload/rollback code before adoption. Do not start
+a replacement while prior cleanup remains unconfirmed.
+
 ## Key Interfaces
 
 ### Module
