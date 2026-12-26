@@ -40,6 +40,23 @@ type JobStore interface {
 	CleanupOldExecutions(before time.Time) error
 }
 
+// AtomicJobStore is an optional extension for stores shared by schedulers.
+// CompareAndSwapJob replaces the expected revision atomically and returns a
+// fresh revision. Implementations must never reuse a revision for the same ID,
+// including after deletion and recreation.
+type AtomicJobStore interface {
+	JobStore
+	CompareAndSwapJob(expectedRevision uint64, job Job) (Job, error)
+	// FinalizeJobExecution commits an owned job transition and its open execution
+	// record together. Completed/failed job status must match execution status.
+	// A recurring job may advance to its exact next scheduled occurrence.
+	// A cancelled job may close only its matching open execution without
+	// changing the job. Terminal history is immutable.
+	// ErrExecutionNotFound or ErrNoExecutionsFound are definite no-write
+	// refusals; other errors may be ambiguous and require read-only recovery.
+	FinalizeJobExecution(expectedRevision uint64, job Job, execution JobExecution) (Job, error)
+}
+
 // PersistableJobStore extends JobStore with configurable persistence capabilities
 type PersistableJobStore interface {
 	JobStore

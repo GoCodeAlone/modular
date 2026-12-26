@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/GoCodeAlone/modular"
@@ -24,6 +25,7 @@ type SchedulerBDDTestContext struct {
 	eventObserver *testEventObserver
 	scheduledAt   time.Time
 	started       bool
+	recoveredRuns atomic.Int32
 }
 
 // testEventObserver captures CloudEvents during testing
@@ -75,6 +77,7 @@ func (ctx *SchedulerBDDTestContext) resetContext() {
 	ctx.jobCompleted = false
 	ctx.jobResults = nil
 	ctx.started = false
+	ctx.recoveredRuns.Store(0)
 }
 
 // ensureAppStarted starts the application once per scenario so scheduled jobs can execute and emit events
