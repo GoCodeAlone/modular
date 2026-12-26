@@ -390,26 +390,13 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_TAG: ${{ steps.version.outputs.next_version }}
 
-      - name: Announce to Go proxy
+      - name: Verify published release in Go proxy
         if: steps.detect.outputs.core_changed == 'true' && steps.check_module_path.outputs.needs_update != 'true'
-        run: |
-          set -euo pipefail
-          VERSION=${{ steps.version.outputs.next_version }}
-          
-          # Extract major version from VERSION
-          MAJOR_VERSION="${VERSION#v}"
-          MAJOR_VERSION="${MAJOR_VERSION%%.*}"
-          
-          # Construct correct module path with version suffix for v2+
-          if [ "$MAJOR_VERSION" -ge 2 ]; then
-            MODULE_NAME="github.com/GoCodeAlone/modular/v${MAJOR_VERSION}"
-          else
-            MODULE_NAME="github.com/GoCodeAlone/modular"
-          fi
-          
-          echo "Announcing ${MODULE_NAME}@${VERSION} to Go proxy..."
-          GOPROXY=proxy.golang.org go list -m ${MODULE_NAME}@${VERSION}
-          echo "✓ Announced version ${VERSION} to Go proxy"
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ steps.version.outputs.next_version }}
+          SOURCE_SHA: ${{ github.sha }}
+        run: bash scripts/verify-go-proxy-release.sh "$RELEASE_TAG" "$SOURCE_SHA"
 
   bump-modules:
     needs: release

@@ -1,0 +1,37 @@
+name: Verify Published Go Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing canonical core or nested module release tag'
+        required: true
+        type: string
+      source_sha:
+        description: 'Expected exact signed source SHA of that existing tag'
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version: '^1.26'
+          check-latest: true
+          cache: false
+      - name: Verify existing published release (read-only)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.tag }}
+          SOURCE_SHA: ${{ inputs.source_sha }}
+        run: bash scripts/verify-go-proxy-release.sh "$RELEASE_TAG" "$SOURCE_SHA"
