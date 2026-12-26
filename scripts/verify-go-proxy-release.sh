@@ -55,9 +55,24 @@ jq -se --arg sha "$sha" 'length==1 and (.[0] | .sha==$sha and .verification.veri
 read_api "repos/$repo/releases/tags/$tag" "$work/release.json"
 jq -se --arg tag "$tag" 'length==1 and (.[0] | .tag_name==$tag and .draft==false and .prerelease==false and (.id|type=="number" and .>0))' "$work/release.json" >/dev/null 2>&1 || fail 'canonical published release mismatch'
 read_api "repos/$repo/contents/$manifest?ref=$sha" "$work/manifest.json"
-jq -se --arg manifest "$manifest" 'length==1 and (.[0] | .path==$manifest and .type=="file" and .encoding=="base64" and (.size|type=="number" and .>0 and .<=65536 and floor==.) and (.content|type=="string" and length<=90000))' "$work/manifest.json" >/dev/null 2>&1 || fail 'invalid tagged module manifest'
-jq -jr '.content|@base64d' "$work/manifest.json" > "$work/tagged.mod" 2>/dev/null || fail 'invalid tagged module manifest encoding'
+jq -se --arg manifest "$manifest" 'length==1 and (.[0] | .path==$manifest and .type=="file" and .encoding=="base64" and (.size|type=="number" and .>0 and .<=65536 and floor==.) and (.content|type=="string" and length>0 and length<=90000) and (.sha|type=="string" and test("^[0-9a-f]{40}$")))' "$work/manifest.json" >/dev/null 2>&1 || fail 'invalid tagged module manifest'
+# GitHub's contents API may wrap base64 at 60 columns with LF. Accept
+# canonical unwrapped or 60-column wrapped alphabet/padding only, and
+# round-trip with the byte-safe base64 utility to reject noncanonical pad bits.
+jq -e '
+    .content as $content |
+    ($content|split("\n")) as $lines |
+    (if ($lines|length)==1 then true
+     else (if $lines[-1]=="" then $lines[0:-1] else $lines end) |
+        length>0 and all(.[0:-1][];length==60) and (.[-1]|length>0 and length<=60)
+     end) and
+    ($content|gsub("\n";"")|length>0 and test("^([A-Za-z0-9+/]{4})*([A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$"))
+' "$work/manifest.json" >/dev/null 2>&1 || fail 'invalid tagged module manifest encoding'
+encoded=$(jq -jr '.content|gsub("\n";"")' "$work/manifest.json")
+printf '%s' "$encoded" | base64 -d > "$work/tagged.mod" 2>/dev/null || fail 'invalid tagged module manifest encoding'
+[[ "$(base64 < "$work/tagged.mod" | tr -d '\n')" == "$encoded" ]] || fail 'noncanonical tagged module manifest encoding'
 [[ $(wc -c < "$work/tagged.mod") -eq $(jq -r '.size' "$work/manifest.json") ]] || fail 'tagged module manifest size mismatch'
+[[ "$(git hash-object --stdin < "$work/tagged.mod")" == "$(jq -r '.sha' "$work/manifest.json")" ]] || fail 'tagged module blob identity mismatch'
 # Isolate from inherited alternate manifests, workspaces, private/direct proxy
 # fallback, persistent Go config and checksum overrides. Do not use a checkout
 # go.sum or an existing module cache as evidence for public availability.
