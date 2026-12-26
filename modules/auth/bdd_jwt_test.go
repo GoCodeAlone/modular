@@ -1,7 +1,6 @@
 package auth
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"strings"
@@ -177,46 +176,20 @@ func (ctx *AuthBDDTestContext) theErrorShouldIndicateTokenExpiration() error {
 }
 
 func (ctx *AuthBDDTestContext) iRefreshTheToken() error {
-	if ctx.token == "" {
-		return fmt.Errorf("no token to refresh")
+	if ctx.refreshToken == "" {
+		return errors.New("no refresh token to exchange")
 	}
-
-	// First, create a user in the user store for refresh functionality
-	refreshUser := &User{
-		ID:          "refresh-user",
-		Email:       "refresh@example.com",
-		Active:      true,
-		Roles:       []string{"user"},
-		Permissions: []string{"read"},
-	}
-
-	// Create the user in the store
-	if err := ctx.service.userStore.CreateUser(context.Background(), refreshUser); err != nil {
-		// If user already exists, that's fine
-		if err != ErrUserAlreadyExists {
-			ctx.lastError = err
-			return nil
-		}
-	}
-
-	// Generate a token pair for the user
-	tokenPair, err := ctx.service.GenerateToken("refresh-user", map[string]interface{}{
-		"email": "refresh@example.com",
-	})
+	ctx.refreshCounter = ctx.service.tokenCounter
+	ctx.refreshBefore = time.Now()
+	pair, err := ctx.service.RefreshToken(ctx.refreshToken)
+	ctx.refreshAfter = time.Now()
 	if err != nil {
 		ctx.lastError = err
 		return nil
 	}
-
-	// Use the refresh token to get a new token pair
-	newTokenPair, err := ctx.service.RefreshToken(tokenPair.RefreshToken)
-	if err != nil {
-		ctx.lastError = err
-		return nil
-	}
-
-	ctx.token = newTokenPair.AccessToken
-	ctx.newToken = newTokenPair.AccessToken // Set the new token for validation
+	ctx.newRefreshPair = pair
+	ctx.token = pair.AccessToken
+	ctx.newToken = pair.AccessToken
 	return nil
 }
 
@@ -231,9 +204,17 @@ func (ctx *AuthBDDTestContext) aNewTokenShouldBeGenerated() error {
 }
 
 func (ctx *AuthBDDTestContext) theNewTokenShouldHaveUpdatedExpiration() error {
-	// This would require checking the token's expiration time
-	// For now, we assume the refresh worked if we have a new token
-	return ctx.aNewTokenShouldBeGenerated()
+	if err := ctx.aNewTokenShouldBeGenerated(); err != nil {
+		return err
+	}
+	expiry, err := verifyRefreshOutput(ctx.service, ctx.newRefreshPair, ctx.user, ctx.refreshBefore, ctx.refreshAfter, ctx.refreshCounter)
+	if err != nil {
+		return err
+	}
+	if ctx.refreshOldExpiry.IsZero() || !expiry.After(ctx.refreshOldExpiry) || ctx.service.tokenCounter != ctx.refreshCounter+2 {
+		return errors.New("refresh did not extend signed expiry or allocate exactly two tokens")
+	}
+	return nil
 }
 
 // JWT-specific step registration

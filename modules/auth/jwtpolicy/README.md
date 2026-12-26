@@ -56,7 +56,10 @@ permissions still require trusted caller authority, not merely this name guard.
 
 Modular offers an opt-in concrete `Service.GenerateTokenWithProtectedClaims`
 that applies the guard before the existing signer, without changing the
-`AuthService` interface or existing `GenerateToken` / `RefreshToken` behavior.
+`AuthService` interface or direct legacy `GenerateToken` behavior. The
+internal `RefreshToken` output path applies it to the fixed stored-user
+email, roles and permissions. This does not change accepted legacy refresh
+inputs, lifetime settings or the response contract.
 This guard is not full strict-profile issuance: configured lifetimes and
 other legacy signing behavior remain unchanged. Verify compatibility with the
 strict profile separately before switching a consumer. External identity,
