@@ -82,7 +82,7 @@ done
 printf 'curl\n' >> "$CALLS"
 n=$(cat "$ATTEMPTS"); n=$((n+1)); echo "$n" > "$ATTEMPTS"
 case "$CASE" in
-    pending) printf 404; exit 0;;
+    pending|cleanup_pending) printf 404; exit 0;;
     transient_404) if [[ $n == 1 ]]; then printf 404; exit 0; fi;;
     transient_429) if [[ $n == 1 ]]; then printf 429; exit 0; fi;;
     transient_503) if [[ $n == 1 ]]; then printf 503; exit 0; fi;;
@@ -112,7 +112,7 @@ case "$2" in
         module=$(awk '$1=="module"{print $2}' "$4")
         jq -n --arg module "$module" '{Module:{Path:$module}}' ;;
     download)
-        [[ $3 == -json && $4 == "$MODULE@$VERSION" ]] || exit 95
+        [[ $3 == -modcacherw && $4 == -json && $5 == "$MODULE@$VERSION" ]] || exit 95
         [[ ! -e "$GOMODCACHE" ]] || exit 95
         printf 'go-download\n' >> "$CALLS"
         [[ $CASE != sumdb_failure ]] || exit 95
@@ -142,6 +142,21 @@ cat > "$fixture/bin/sleep" <<'MOCK'
 #!/usr/bin/env bash
 printf 'sleep %s\n' "$1" >> "$CALLS"
 MOCK
+# Only intercept the verifier's owned workspace cleanup; the fixture's own
+# trap uses a different argument list. Simulate cleanup command failure after
+# physically removing the tiny fixture directory so tests do not leak files.
+export REAL_RM
+REAL_RM=$(command -v rm)
+cat > "$fixture/bin/rm" <<'MOCK'
+#!/usr/bin/env bash
+set -euo pipefail
+if [[ $# == 3 && $1 == -rf && $2 == -- && ( $CASE == cleanup_verified || $CASE == cleanup_pending ) ]]; then
+    "$REAL_RM" "$@"
+    printf 'cleanup-failed\n' >> "$CALLS"
+    exit 1
+fi
+exec "$REAL_RM" "$@"
+MOCK
 chmod +x "$fixture/bin/"*
 export PATH="$fixture/bin:$PATH"
 count=0
@@ -160,10 +175,14 @@ run_case() {
     [[ $(grep -c '^curl$' "$CALLS" || true) == "$expected_curl" ]]
     [[ $(grep -c '^go-download$' "$CALLS" || true) == "$expected_download" ]]
     [[ $(grep -c '^sleep ' "$CALLS" || true) == "$expected_sleep" ]]
-    if [[ $expected == 0 ]]; then grep -q '^proxy_visibility=verified ' "$fixture/result"; elif grep -q '^proxy_visibility=verified ' "$fixture/result"; then exit 1; fi
+    if [[ $expected == 0 || $CASE == cleanup_verified ]]; then grep -q '^proxy_visibility=verified ' "$fixture/result"; elif grep -q '^proxy_visibility=verified ' "$fixture/result"; then exit 1; fi
     if [[ $expected == 75 ]]; then
         grep -q '^canonical_release=published ' "$fixture/result"; grep -q '^proxy_visibility=pending ' "$fixture/result"
         [[ $(grep '^sleep ' "$CALLS" | tr '\n' ' ') == 'sleep 15 sleep 30 sleep 60 sleep 120 sleep 240 ' ]]
+    fi
+    if [[ $CASE == cleanup_verified || $CASE == cleanup_pending ]]; then
+        grep -q '^isolated verifier cleanup failed$' "$fixture/result"
+        grep -q '^cleanup-failed$' "$CALLS"
     fi
     count=$((count+1)); printf 'PASS %s (%s)\n' "$CASE" "$TAG"
 }
@@ -178,6 +197,8 @@ run_case invalid cmd/modcli/v2.0.0 1 0 0 0
 run_case invalid modcli/v1.1.0 1 0 0 0
 [[ ! -s "$CALLS" ]]
 run_case success modules/reverseproxy/v2.13.2 0 1 1 0
+run_case cleanup_verified modules/reverseproxy/v2.13.2 1 1 1 0
+run_case cleanup_pending modules/reverseproxy/v2.13.2 75 6 0 5
 run_case wrapped_manifest modules/reverseproxy/v2.13.2 0 1 1 0
 run_case wrapped_no_final_lf modules/reverseproxy/v2.13.2 0 1 1 0
 for case in wrong_wrap internal_blank invalid_space invalid_cr invalid_padding noncanonical_bits wrong_manifest_blob missing_manifest_blob; do run_case "$case" modules/reverseproxy/v2.13.2 1 0 0 0; done

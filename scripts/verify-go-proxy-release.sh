@@ -30,7 +30,19 @@ if [[ "$major" != 0 && "$major" != 1 ]]; then
 fi
 ref="refs/tags/$tag"
 work=$(mktemp -d)
-trap 'rm -rf "$work"' EXIT
+# The isolated Go module cache belongs only to this verification. Preserve
+# the verifier's original exit status (including pending=75), but never
+# claim a successful workflow when its owned workspace could not be removed.
+cleanup() {
+    local rc=$?
+    trap - EXIT
+    if ! rm -rf -- "$work" 2>/dev/null; then
+        printf '%s\n' 'isolated verifier cleanup failed' >&2
+        if [[ "$rc" == 0 ]]; then rc=1; fi
+    fi
+    exit "$rc"
+}
+trap cleanup EXIT
 # Require exactly one JSON object and one occurrence of every member path.
 # jq's normal parser chooses the last duplicate member. In its stream, a
 # scalar or empty container produces its own path; a nonempty container's
@@ -120,8 +132,9 @@ done
 
 # An exact public .info alone is not an authenticated module download. Go's
 # official checksum database verification on a fresh cache authenticates the
-# zip and go.mod. Unknown/authenticity failures fail closed, not blind retry.
-(cd "$work"; timeout --kill-after=5s 120s go mod download -json "$module@$version" > "$work/download.json" 2>/dev/null) || fail 'public module checksum verification failed'
+# zip and go.mod. Make only this invocation's owned module cache writable
+# so normal cleanup can remove Go's extracted directories. Unknown/authenticity failures fail closed, not blind retry.
+(cd "$work"; timeout --kill-after=5s 120s go mod download -modcacherw -json "$module@$version" > "$work/download.json" 2>/dev/null) || fail 'public module checksum verification failed'
 [[ $(wc -c < "$work/download.json") -le 65536 ]] || fail 'module download receipt exceeded bound'
 strict_json "$work/download.json" || fail 'invalid or duplicate public module download receipt'
 jq -se --arg module "$module" --arg version "$version" 'length==1 and (.[0] | .Path==$module and .Version==$version and (.Error//"")=="" and (.Sum|type=="string" and test("^h1:[A-Za-z0-9+/]{43}=$")) and (.GoModSum|type=="string" and test("^h1:[A-Za-z0-9+/]{43}=$")) and (.Info|type=="string") and (.GoMod|type=="string"))' "$work/download.json" >/dev/null 2>&1 || fail 'invalid public module checksum receipt'
