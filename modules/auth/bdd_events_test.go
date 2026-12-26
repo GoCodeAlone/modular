@@ -88,7 +88,11 @@ func (ctx *AuthBDDTestContext) iHaveAnAuthModuleWithEventObservationEnabled() er
 	}
 
 	// Create and configure auth module
-	ctx.module = NewModule().(*Module)
+	module, selected, err := ctx.newAuthModule()
+	if err != nil {
+		return err
+	}
+	ctx.module = module
 
 	// Register the auth config section first
 	ctx.observableApp.RegisterConfigSection("auth", authConfigProvider)
@@ -109,6 +113,9 @@ func (ctx *AuthBDDTestContext) iHaveAnAuthModuleWithEventObservationEnabled() er
 	// Use the service from the module directly instead of getting it from the service registry
 	// This ensures we're using the same instance that has the event emitter set up
 	ctx.service = ctx.module.service
+	if selected != nil && ctx.service.userStore != selected {
+		return fmt.Errorf("snapshot observable BDD store was not injected")
+	}
 	ctx.app = ctx.observableApp
 
 	return nil

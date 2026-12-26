@@ -8,17 +8,31 @@ import (
 	"time"
 )
 
-// MemoryUserStore implements UserStore interface using in-memory storage
+// MemoryUserStore implements UserStore interface using in-memory storage. The legacy
+// constructor retains caller-owned pointers; prefer NewSnapshotMemoryUserStore
+// for detached ownership. The mode is fixed at construction.
 type MemoryUserStore struct {
-	users map[string]*User
-	mutex sync.RWMutex
+	users     map[string]*User
+	mutex     sync.RWMutex
+	snapshots bool
 }
 
-// NewMemoryUserStore creates a new in-memory user store
+// NewMemoryUserStore creates the legacy in-memory user store. Its pointer
+// aliasing and update semantics are retained for v1 compatibility.
 func NewMemoryUserStore() *MemoryUserStore {
 	return &MemoryUserStore{
 		users: make(map[string]*User),
 	}
+}
+
+// NewSnapshotMemoryUserStore opts into detached user records and atomic
+// exact-email uniqueness. Unsupported metadata returns ErrInvalidUserMetadata
+// before any store/caller timestamp mutation. Callers must not mutate input
+// concurrently with CreateUser or UpdateUser, and must explicitly UpdateUser
+// to persist changes to a returned snapshot. This is not a lost-update CAS or
+// an already-issued token revocation mechanism.
+func NewSnapshotMemoryUserStore() *MemoryUserStore {
+	return &MemoryUserStore{users: make(map[string]*User), snapshots: true}
 }
 
 // GetUser retrieves a user by ID
@@ -31,6 +45,9 @@ func (s *MemoryUserStore) GetUser(ctx context.Context, userID string) (*User, er
 		return nil, ErrUserNotFound
 	}
 
+	if s.snapshots {
+		return cloneMemoryUser(user)
+	}
 	return user, nil
 }
 
@@ -41,6 +58,9 @@ func (s *MemoryUserStore) GetUserByEmail(ctx context.Context, email string) (*Us
 
 	for _, user := range s.users {
 		if user.Email == email {
+			if s.snapshots {
+				return cloneMemoryUser(user)
+			}
 			return user, nil
 		}
 	}
@@ -65,6 +85,17 @@ func (s *MemoryUserStore) CreateUser(ctx context.Context, user *User) error {
 		}
 	}
 
+	if s.snapshots {
+		snapshot, err := cloneMemoryUser(user)
+		if err != nil {
+			return err
+		}
+		snapshot.CreatedAt = time.Now()
+		snapshot.UpdatedAt = time.Now()
+		user.CreatedAt, user.UpdatedAt = snapshot.CreatedAt, snapshot.UpdatedAt
+		s.users[snapshot.ID] = snapshot
+		return nil
+	}
 	user.CreatedAt = time.Now()
 	user.UpdatedAt = time.Now()
 	s.users[user.ID] = user
@@ -81,6 +112,21 @@ func (s *MemoryUserStore) UpdateUser(ctx context.Context, user *User) error {
 		return ErrUserNotFound
 	}
 
+	if s.snapshots {
+		for id, existing := range s.users {
+			if id != user.ID && existing.Email == user.Email {
+				return ErrUserAlreadyExists
+			}
+		}
+		snapshot, err := cloneMemoryUser(user)
+		if err != nil {
+			return err
+		}
+		snapshot.UpdatedAt = time.Now()
+		user.UpdatedAt = snapshot.UpdatedAt
+		s.users[snapshot.ID] = snapshot
+		return nil
+	}
 	user.UpdatedAt = time.Now()
 	s.users[user.ID] = user
 
