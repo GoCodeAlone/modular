@@ -2,6 +2,7 @@ package eventbus
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"sync"
 	"sync/atomic"
@@ -16,12 +17,16 @@ type MemoryEventBus struct {
 	config         *EventBusConfig
 	subscriptions  map[string]map[string]*memorySubscription
 	topicMutex     sync.RWMutex
+	lifecycleMu    sync.Mutex // generation admission and one shutdown flight
+	draining       bool
+	generation     uint64
+	stopDone       chan struct{}
 	workerPool     chan func()
 	ctx            context.Context
 	cancel         context.CancelFunc
 	wg             sync.WaitGroup
 	isStarted      atomic.Bool
-	eventHistory   map[string][]Event
+	eventHistory   map[string][]memoryHistoryEntry
 	historyMutex   sync.RWMutex
 	retentionTimer *time.Timer
 	module         *EventBusModule // Reference to emit events
@@ -30,17 +35,27 @@ type MemoryEventBus struct {
 	droppedCount   uint64          // stats
 }
 
+// The history owns the timestamp observed before generation admission. Retention
+// never invokes caller-provided EventContext methods under its history lock.
+type memoryHistoryEntry struct {
+	Event
+	when time.Time
+}
+
 // memorySubscription represents a subscription in the memory event bus
 type memorySubscription struct {
-	id        string
-	topic     string
-	handler   EventHandler
-	isAsync   bool
-	eventCh   chan Event
-	done      chan struct{}
-	finished  chan struct{} // closed when handler goroutine exits
-	cancelled bool
-	mutex     sync.RWMutex
+	id         string
+	topic      string
+	handler    EventHandler
+	isAsync    bool
+	eventCh    chan Event
+	done       chan struct{}
+	finished   chan struct{} // closed when handler goroutine exits
+	cancelled  bool
+	mutex      sync.RWMutex
+	owner      *MemoryEventBus
+	generation uint64
+	senders    sync.WaitGroup // Add only while registration is active under mutex
 }
 
 // Topic returns the topic of the subscription
@@ -65,17 +80,44 @@ func (s *memorySubscription) isCancelled() bool {
 	return s.cancelled
 }
 
-// Cancel cancels the subscription
-func (s *memorySubscription) Cancel() error {
+// reserveSender pins one eligible publication copy. Retirement closes this
+// admission before the listener waits for all previously admitted senders.
+func (s *memorySubscription) reserveSender() bool {
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
-
 	if s.cancelled {
-		return nil
+		return false
 	}
+	s.senders.Add(1)
+	return true
+}
 
-	close(s.done)
-	s.cancelled = true
+// retire closes sender admission and removes only this exact registration.
+// When owned, the topic and subscription locks use the same order as Publish.
+func (s *memorySubscription) retire() bool {
+	if s.owner != nil {
+		return s.owner.removeSubscription(s)
+	}
+	s.mutex.Lock()
+	defer s.mutex.Unlock()
+	s.cancelLocked()
+	return false
+}
+
+func (s *memorySubscription) cancelLocked() {
+	if !s.cancelled {
+		s.cancelled = true
+		close(s.done)
+	}
+}
+
+// Cancel retires registration, not callbacks already admitted to execution.
+// Emit deletion on explicit last-topic retirement; a later Unsubscribe of
+// the same handle observes no second deletion.
+func (s *memorySubscription) Cancel() error {
+	if s.retire() {
+		s.owner.emitEvent(context.Background(), EventTypeTopicDeleted, "memory-eventbus", map[string]interface{}{"topic": s.topic})
+	}
 	return nil
 }
 
@@ -84,7 +126,7 @@ func NewMemoryEventBus(config *EventBusConfig) *MemoryEventBus {
 	return &MemoryEventBus{
 		config:        config,
 		subscriptions: make(map[string]map[string]*memorySubscription),
-		eventHistory:  make(map[string][]Event),
+		eventHistory:  make(map[string][]memoryHistoryEntry),
 		module:        nil, // Will be set when attached to a module
 	}
 }
@@ -112,71 +154,125 @@ func (m *MemoryEventBus) emitEvent(ctx context.Context, eventType, source string
 	}
 }
 
-// Start initializes the event bus
+// runningLocked is the sole admission predicate. A canceled parent context
+// closes admission even before explicit Stop begins reconciliation.
+func (m *MemoryEventBus) runningLocked() bool {
+	return m.isStarted.Load() && !m.draining && m.ctx.Err() == nil
+}
+
+// Start initializes a fresh generation only after confirmed previous cleanup.
 func (m *MemoryEventBus) Start(ctx context.Context) error {
+	return m.startGeneration(ctx, m.cleanupOldEvents)
+}
+
+// Bind the generation's retention operation once, alongside its context and
+// timer. Keeping it explicit permits deterministic ownership qualification.
+func (m *MemoryEventBus) startGeneration(ctx context.Context, cleanupRetention func()) error {
+	m.lifecycleMu.Lock()
 	if m.isStarted.Load() {
+		running := m.runningLocked()
+		m.lifecycleMu.Unlock()
+		if !running {
+			return ErrEventBusShutdownTimeout
+		}
 		return nil
 	}
-
-	m.ctx, m.cancel = context.WithCancel(ctx) //nolint:gosec // G118: cancel is stored in m.cancel and called in Stop()
-
-	// Initialize worker pool for async event handling.
-	// Buffer size is MaxEventQueueSize so the task queue can absorb bursts
-	// without dropping events just because workers are momentarily busy.
+	before := m.generation
+	m.lifecycleMu.Unlock()
+	// Creating a child can call caller-owned context methods; never do that
+	// under the lifecycle lock. Revalidate generation before installing it.
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	genCtx, cancel := context.WithCancel(ctx) //nolint:gosec // G118: retained generation cancel is stored on admission and called by Stop
+	m.lifecycleMu.Lock()
+	if m.isStarted.Load() {
+		running := m.runningLocked()
+		m.lifecycleMu.Unlock()
+		cancel()
+		if !running {
+			return ErrEventBusShutdownTimeout
+		}
+		return nil
+	}
+	if m.generation != before {
+		m.lifecycleMu.Unlock()
+		cancel()
+		return ErrEventBusNotStarted
+	}
+	if err := genCtx.Err(); err != nil {
+		m.lifecycleMu.Unlock()
+		cancel()
+		return err
+	}
+	defer m.lifecycleMu.Unlock()
+	m.ctx, m.cancel = genCtx, cancel
+	m.generation++
+	m.stopDone = nil
 	m.workerPool = make(chan func(), m.config.MaxEventQueueSize)
-	for i := 0; i < m.config.WorkerCount; i++ {
+	for range m.config.WorkerCount {
 		m.wg.Add(1)
 		go m.worker()
 	}
-
-	// Start retention timer to clean up old events
-	m.startRetentionTimer()
-
+	// The timer loop is a generation-owned worker, joined before restart.
+	m.retentionTimer = time.NewTimer(24 * time.Hour)
+	m.wg.Add(1)
+	go m.retentionLoop(m.ctx, m.retentionTimer, cleanupRetention)
 	m.isStarted.Store(true)
 	return nil
 }
 
-// Stop shuts down the event bus
+// Stop closes admission once and joins the same owned completion on every
+// call. An expired caller deadline never permits a competing generation.
 func (m *MemoryEventBus) Stop(ctx context.Context) error {
+	m.lifecycleMu.Lock()
 	if !m.isStarted.Load() {
+		m.lifecycleMu.Unlock()
 		return nil
 	}
-
-	// Cancel context to signal all workers to stop
-	if m.cancel != nil {
-		m.cancel()
+	if !m.draining {
+		m.draining = true
+		m.stopDone = make(chan struct{})
+		go m.finishStop(m.stopDone, m.cancel)
 	}
-
-	// Stop retention timer
-	if m.retentionTimer != nil {
-		m.retentionTimer.Stop()
-	}
-
-	// Wait for all workers to finish
-	done := make(chan struct{})
-	go func() {
-		defer func() {
-			if r := recover(); r != nil {
-				slog.Error("panic recovered in memory eventbus shutdown waiter", "error", r)
-			}
-		}()
-		m.wg.Wait()
-		close(done)
-	}()
-
+	done := m.stopDone
+	m.lifecycleMu.Unlock()
 	select {
 	case <-done:
-		// All workers and handler goroutines have exited. Nothing can now send
-		// to or receive from the worker pool, so any tasks still queued were
-		// dequeued from subscriber channels but never executed — count them as
-		// dropped so Stats() conservation holds for async subscriptions (#112).
-		m.drainWorkerPool()
-	case <-ctx.Done():
-		return ErrEventBusShutdownTimeout
+		return nil
+	default:
 	}
+	select {
+	case <-done:
+		return nil
+	case <-ctx.Done():
+		// A known completed generation can be reported even if the caller
+		// deadline became ready at the same instant.
+		select {
+		case <-done:
+			return nil
+		default:
+			return ErrEventBusShutdownTimeout
+		}
+	}
+}
 
+func (m *MemoryEventBus) finishStop(done chan struct{}, cancel context.CancelFunc) {
+	// Cancellation can consult a caller-owned parent context; run it in the
+	// retained flight, outside the lifecycle lock and individual Stop deadlines.
+	cancel()
+	// No Add can race Wait: running admission was closed under lifecycleMu.
+	// All admitted publishers, listeners, workers and the timer are joined.
+	m.wg.Wait()
+	m.drainWorkerPool()
+	m.lifecycleMu.Lock()
+	defer m.lifecycleMu.Unlock()
+	m.topicMutex.Lock()
+	m.subscriptions = make(map[string]map[string]*memorySubscription)
+	m.topicMutex.Unlock()
 	m.isStarted.Store(false)
-	return nil
+	m.draining = false
+	close(done)
 }
 
 // drainWorkerPool counts any async handler tasks still queued in the worker
@@ -211,132 +307,194 @@ func matchesTopic(eventTopic, subscriptionTopic string) bool {
 	return false
 }
 
-// Publish sends an event to the specified topic
+// runningGeneration is an observation, not admission. The caller must recheck
+// the same generation after its own code runs.
+func (m *MemoryEventBus) runningGeneration() (uint64, error) {
+	m.lifecycleMu.Lock()
+	defer m.lifecycleMu.Unlock()
+	if !m.runningLocked() {
+		return 0, ErrEventBusNotStarted
+	}
+	return m.generation, nil
+}
+
+func canceledCaller(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return context.Canceled // defensively fail closed for a closed Done channel
+}
+
+// Publish admits a snapshot of eligible copies as one owned generation
+// operation. Cancellation may interrupt partial fanout; it is never a
+// success receipt or permission to retry copies already accepted.
 func (m *MemoryEventBus) Publish(ctx context.Context, event Event) error {
-	if !m.isStarted.Load() {
+	generation, err := m.runningGeneration()
+	if err != nil {
+		return err
+	}
+	if err = ctx.Err(); err != nil {
+		return err
+	}
+	callerDone := ctx.Done()
+	// EventContext is caller-owned. Type/Time/SetTime may panic or reenter us.
+	// Capture them before reserving ownership, then recheck the exact observed
+	// generation and caller cancellation. No caller code under either lock.
+	publishedTopic := event.Type()
+	when := event.Time()
+	if when.IsZero() {
+		event.SetTime(time.Now())
+		when = event.Time()
+	}
+	m.lifecycleMu.Lock()
+	if !m.runningLocked() || m.generation != generation {
+		m.lifecycleMu.Unlock()
 		return ErrEventBusNotStarted
 	}
-
-	// Set event time if not already set
-	if event.Time().IsZero() {
-		event.SetTime(time.Now())
+	select {
+	case <-callerDone:
+		m.lifecycleMu.Unlock()
+		return canceledCaller(ctx)
+	default:
 	}
-
-	// Store in event history
-	m.storeEventHistory(event)
-
-	// Get all matching subscribers (exact match + wildcard matches)
+	genCtx := m.ctx
+	m.wg.Add(1)
+	defer m.wg.Done()
+	// Snapshot exact eligible recipient identities before releasing admission.
 	m.topicMutex.RLock()
 	var allMatchingSubs []*memorySubscription
-
-	// Check all subscription topics to find matches
-	for subscriptionTopic, subsMap := range m.subscriptions {
-		if matchesTopic(event.Type(), subscriptionTopic) {
-			for _, sub := range subsMap {
-				allMatchingSubs = append(allMatchingSubs, sub)
+	for topic, subs := range m.subscriptions {
+		if matchesTopic(publishedTopic, topic) {
+			for _, sub := range subs {
+				if !sub.isCancelled() {
+					allMatchingSubs = append(allMatchingSubs, sub)
+				}
 			}
 		}
 	}
 	m.topicMutex.RUnlock()
-
-	// If no matching subscribers, just return
-	if len(allMatchingSubs) == 0 {
-		return nil
-	}
-
-	// Optional rotation for fairness. We deliberately removed the previous random shuffle fallback
-	// (when rotation disabled) to preserve deterministic ordering and avoid per-publish RNG cost.
-	if m.config.RotateSubscriberOrder && len(allMatchingSubs) > 1 {
-		pc := atomic.AddUint64(&m.pubCounter, 1) - 1
-		ln := len(allMatchingSubs)
-		if ln <= 0 {
-			return nil
+	m.lifecycleMu.Unlock()
+	// Account for every eligible copy even if cancellation cuts short fanout.
+	next := 0
+	defer func() {
+		for range allMatchingSubs[next:] {
+			atomic.AddUint64(&m.droppedCount, 1)
 		}
-		// Compute rotation starting offset. We keep start as uint64 and avoid any uint64->int cast
-		// (gosec G115) by performing a manual copy instead of slicing with an int index.
-		start64 := pc % uint64(ln)
-		if start64 != 0 { // avoid allocation when rotation index is zero
-			rotated := make([]*memorySubscription, 0, ln)
-			// First copy from start64 to end
-			for i := start64; i < uint64(ln); i++ {
+	}()
+	m.storeEventHistory(publishedTopic, when, event)
+	// Preserve the existing optional rotating fanout order.
+	if m.config.RotateSubscriberOrder && len(allMatchingSubs) > 1 {
+		count := atomic.AddUint64(&m.pubCounter, 1) - 1
+		offset := count % uint64(len(allMatchingSubs))
+		if offset != 0 {
+			rotated := make([]*memorySubscription, 0, len(allMatchingSubs))
+			for i := offset; i < uint64(len(allMatchingSubs)); i++ {
 				rotated = append(rotated, allMatchingSubs[i])
 			}
-			// Then copy from 0 to start64-1
-			for i := uint64(0); i < start64; i++ {
+			for i := uint64(0); i < offset; i++ {
 				rotated = append(rotated, allMatchingSubs[i])
 			}
 			allMatchingSubs = rotated
 		}
 	}
-
-	mode := m.config.DeliveryMode
-	blockTimeout := m.config.PublishBlockTimeout
-
 	for _, sub := range allMatchingSubs {
-		sub.mutex.RLock()
-		if sub.cancelled {
-			sub.mutex.RUnlock()
-			continue
+		// Pin only the copy about to be sent; a blocked earlier recipient must
+		// not keep an unrelated retired subscriber's listener in custody.
+		sent, err := m.sendReserved(ctx, genCtx, sub, event)
+		if !sent {
+			atomic.AddUint64(&m.droppedCount, 1)
 		}
-		sub.mutex.RUnlock()
+		next++
+		if err != nil {
+			return err
+		}
+		if !sent {
+			slog.Warn("Subscriber channel full, dropping event", "topic", publishedTopic, "subscription_id", sub.id, "delivery_mode", m.config.DeliveryMode)
+		}
+	}
+	// Zero recipients remains healthy success only while both contexts are live.
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := genCtx.Err(); err != nil {
+		return errors.Join(ErrEventBusNotStarted, err)
+	}
+	return nil
+}
 
-		var sent bool
-		switch mode {
-		case "block":
-			// block until space (respect context)
-			select {
-			case sub.eventCh <- event:
-				sent = true
-			case <-ctx.Done():
-				// treat as drop due to cancellation
-			}
-		case "timeout":
-			if blockTimeout <= 0 {
-				// immediate attempt then drop
-				select {
-				case sub.eventCh <- event:
-					sent = true
-				default:
-				}
-			} else {
-				deadline := time.NewTimer(blockTimeout)
-				select {
-				case sub.eventCh <- event:
-					sent = true
-				case <-deadline.C:
-					// timeout drop
-				case <-ctx.Done():
-				}
-				// Race-free, version-safe drain. On Go 1.23+ timer channels are
-				// unbuffered, so the legacy unconditional `<-deadline.C` blocks
-				// forever once the timer has fired and the select consumed the
-				// tick (issue #112). The non-blocking select covers both the
-				// timer-fired and ctx-cancelled exit branches.
-				if !deadline.Stop() {
-					select {
-					case <-deadline.C:
-					default:
-					}
-				}
-			}
-		default: // "drop"
+func publicationCanceled(ctx, genCtx context.Context, sub *memorySubscription) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if err := genCtx.Err(); err != nil {
+		return errors.Join(ErrEventBusNotStarted, err)
+	}
+	if sub.isCancelled() {
+		return context.Canceled
+	}
+	return nil
+}
+
+// A retired registration cannot acquire another sender reference. A copy
+// selected before retirement is still accounted as a drop if it cannot send.
+func (m *MemoryEventBus) sendReserved(ctx, genCtx context.Context, sub *memorySubscription, event Event) (bool, error) {
+	if !sub.reserveSender() {
+		return false, context.Canceled
+	}
+	defer sub.senders.Done()
+	return m.sendToSubscription(ctx, genCtx, sub, event)
+}
+
+// Sending holds no lifecycle or subscription lock. A racing ready send may
+// enter a retired queue, but its reserved sender reference prevents premature
+// drain; the copy is counted by the receiver or final drain exactly once.
+func (m *MemoryEventBus) sendToSubscription(ctx, genCtx context.Context, sub *memorySubscription, event Event) (bool, error) {
+	if err := publicationCanceled(ctx, genCtx, sub); err != nil {
+		return false, err
+	}
+	var sent bool
+	switch m.config.DeliveryMode {
+	case "block":
+		select {
+		case sub.eventCh <- event:
+			sent = true
+		case <-ctx.Done():
+		case <-genCtx.Done():
+		case <-sub.done:
+		}
+	case "timeout":
+		if m.config.PublishBlockTimeout <= 0 {
 			select {
 			case sub.eventCh <- event:
 				sent = true
 			default:
 			}
+		} else {
+			deadline := time.NewTimer(m.config.PublishBlockTimeout)
+			select {
+			case sub.eventCh <- event:
+				sent = true
+			case <-deadline.C:
+			case <-ctx.Done():
+			case <-genCtx.Done():
+			case <-sub.done:
+			}
+			// Keep the version-safe nonblocking drain required by issue #112.
+			if !deadline.Stop() {
+				select {
+				case <-deadline.C:
+				default:
+				}
+			}
 		}
-		// Only count drops at publish time; successful sends accounted when processed.
-		if !sent {
-			atomic.AddUint64(&m.droppedCount, 1)
-			slog.Warn("Subscriber channel full, dropping event",
-				"topic", event.Type(),
-				"subscription_id", sub.id,
-				"delivery_mode", mode)
+	default:
+		select {
+		case sub.eventCh <- event:
+			sent = true
+		default:
 		}
 	}
-
-	return nil
+	return sent, publicationCanceled(ctx, genCtx, sub)
 }
 
 // Subscribe registers a handler for a topic
@@ -349,104 +507,112 @@ func (m *MemoryEventBus) SubscribeAsync(ctx context.Context, topic string, handl
 	return m.subscribe(ctx, topic, handler, true)
 }
 
-// subscribe is the internal implementation for both Subscribe and SubscribeAsync
+// subscribe reserves both the registration operation and the listener under
+// the same lifecycle admission as Stop; it cannot add a worker after Wait.
 func (m *MemoryEventBus) subscribe(ctx context.Context, topic string, handler EventHandler, isAsync bool) (Subscription, error) {
-	if !m.isStarted.Load() {
+	generation, err := m.runningGeneration()
+	if err != nil {
+		return nil, err
+	}
+	if err = ctx.Err(); err != nil {
+		return nil, err
+	}
+	callerDone := ctx.Done()
+	m.lifecycleMu.Lock()
+	if !m.runningLocked() || m.generation != generation {
+		m.lifecycleMu.Unlock()
 		return nil, ErrEventBusNotStarted
 	}
-
+	select {
+	case <-callerDone:
+		m.lifecycleMu.Unlock()
+		return nil, canceledCaller(ctx)
+	default:
+	}
 	if handler == nil {
+		m.lifecycleMu.Unlock()
 		return nil, ErrEventHandlerNil
 	}
-
-	// Create a new subscription
-	sub := &memorySubscription{
-		id:        uuid.New().String(),
-		topic:     topic,
-		handler:   handler,
-		isAsync:   isAsync,
-		eventCh:   make(chan Event, m.config.DefaultEventBufferSize),
-		done:      make(chan struct{}),
-		finished:  make(chan struct{}),
-		cancelled: false,
-	}
-
-	// Add to subscriptions map
+	genCtx := m.ctx
+	sub := &memorySubscription{id: uuid.New().String(), topic: topic, handler: handler, isAsync: isAsync,
+		eventCh: make(chan Event, m.config.DefaultEventBufferSize), done: make(chan struct{}), finished: make(chan struct{}), owner: m, generation: m.generation}
 	m.topicMutex.Lock()
-	isNewTopic := false
-	if _, ok := m.subscriptions[topic]; !ok {
+	_, exists := m.subscriptions[topic]
+	if !exists {
 		m.subscriptions[topic] = make(map[string]*memorySubscription)
-		isNewTopic = true
 	}
 	m.subscriptions[topic][sub.id] = sub
 	m.topicMutex.Unlock()
-
-	// Emit topic created event if this is a new topic
-	if isNewTopic {
-		m.emitEvent(ctx, EventTypeTopicCreated, "memory-eventbus", map[string]interface{}{
-			"topic": topic,
-		})
-	}
-
-	// Start event listener goroutine and wait for it to be ready
+	m.wg.Add(2)
 	started := make(chan struct{})
-	m.wg.Add(1)
 	go func() {
 		defer func() {
 			if r := recover(); r != nil {
 				slog.Error("handleEvents panic recovered", "error", r, "topic", sub.topic)
 			}
 		}()
-		close(started) // Signal that the goroutine has started
+		close(started)
 		m.handleEvents(sub)
 	}()
-
-	// Wait for the goroutine to be ready before returning
+	m.lifecycleMu.Unlock()
+	defer m.wg.Done()
+	if !exists {
+		m.emitEvent(ctx, EventTypeTopicCreated, "memory-eventbus", map[string]interface{}{"topic": topic})
+	}
 	<-started
-
+	if genCtx.Err() != nil {
+		sub.retire()
+		return nil, ErrEventBusNotStarted
+	}
 	return sub, nil
 }
 
-// Unsubscribe removes a subscription
+// removeSubscription never acts by ID alone: an old or foreign handle cannot
+// affect a replacement generation. It returns whether this ended a topic.
+func (m *MemoryEventBus) removeSubscription(sub *memorySubscription) bool {
+	m.topicMutex.Lock()
+	defer m.topicMutex.Unlock()
+	sub.mutex.Lock()
+	defer sub.mutex.Unlock()
+	sub.cancelLocked()
+	subs := m.subscriptions[sub.topic]
+	if subs[sub.id] != sub {
+		return false
+	}
+	delete(subs, sub.id)
+	if len(subs) == 0 {
+		delete(m.subscriptions, sub.topic)
+		return true
+	}
+	return false
+}
+
+// Unsubscribe is registration retirement, not a receipt that an already
+// executing callback completed. Its existing short wait is preserved.
 func (m *MemoryEventBus) Unsubscribe(ctx context.Context, subscription Subscription) error {
-	if !m.isStarted.Load() {
+	m.lifecycleMu.Lock()
+	if !m.runningLocked() {
+		m.lifecycleMu.Unlock()
 		return ErrEventBusNotStarted
 	}
-
 	sub, ok := subscription.(*memorySubscription)
-	if !ok {
+	if !ok || sub == nil || sub.owner != m || sub.generation != m.generation {
+		m.lifecycleMu.Unlock()
 		return ErrInvalidSubscriptionType
 	}
-
-	// Cancel the subscription (sets cancelled flag and closes done channel)
-	if err := sub.Cancel(); err != nil {
-		return err
-	}
-
-	// Remove from subscriptions map
-	m.topicMutex.Lock()
-	topicDeleted := false
-	if subs, ok := m.subscriptions[sub.topic]; ok {
-		delete(subs, sub.id)
-		if len(subs) == 0 {
-			delete(m.subscriptions, sub.topic)
-			topicDeleted = true
-		}
-	}
-	m.topicMutex.Unlock()
-
-	// Wait (briefly) for handler goroutine to terminate to avoid post-unsubscribe deliveries
-	t := time.NewTimer(100 * time.Millisecond)
-	defer t.Stop()
+	m.wg.Add(1)
+	m.lifecycleMu.Unlock()
+	defer m.wg.Done()
+	deleted := sub.retire()
+	timer := time.NewTimer(100 * time.Millisecond)
+	defer timer.Stop()
 	select {
 	case <-sub.finished:
-	case <-t.C:
+	case <-timer.C:
+	case <-ctx.Done():
 	}
-
-	if topicDeleted {
-		m.emitEvent(ctx, EventTypeTopicDeleted, "memory-eventbus", map[string]interface{}{
-			"topic": sub.topic,
-		})
+	if deleted {
+		m.emitEvent(ctx, EventTypeTopicDeleted, "memory-eventbus", map[string]interface{}{"topic": sub.topic})
 	}
 	return nil
 }
@@ -476,17 +642,24 @@ func (m *MemoryEventBus) SubscriberCount(topic string) int {
 	return 0
 }
 
-// handleEvents processes events for a subscription
+// claimDelivery is the exact callback-admission boundary, ordered with Stop
+// and subscription retirement. A claimed callback runs outside the locks.
+func (m *MemoryEventBus) claimDelivery(sub *memorySubscription) bool {
+	m.lifecycleMu.Lock()
+	defer m.lifecycleMu.Unlock()
+	return m.runningLocked() && sub.owner == m && sub.generation == m.generation && !sub.isCancelled()
+}
+
+// handleEvents owns the single reader of this subscription until retirement.
 func (m *MemoryEventBus) handleEvents(sub *memorySubscription) {
 	defer m.wg.Done()
 	defer close(sub.finished)
-	// Runs first (LIFO), before finished is closed: on every exit path, count
-	// events still buffered in the subscriber channel as dropped (at-most-once
-	// teardown contract, #112). Placed as a defer so no exit return can skip it.
-	defer m.drainSubscription(sub)
-
+	defer func() {
+		sub.retire() // closes sender admission and wakes blocked sends before Wait
+		sub.senders.Wait()
+		m.drainSubscription(sub)
+	}()
 	for {
-		// Fast path: if subscription cancelled, exit before selecting (avoids processing backlog after unsubscribe)
 		if sub.isCancelled() {
 			return
 		}
@@ -496,68 +669,44 @@ func (m *MemoryEventBus) handleEvents(sub *memorySubscription) {
 		case <-sub.done:
 			return
 		case event := <-sub.eventCh:
-			// Re-check cancellation after dequeue to avoid processing additional events post-unsubscribe.
-			if sub.isCancelled() {
-				// This event was dequeued but will not be handled — count it as
-				// dropped (the deferred drain handles the rest of the buffer).
-				atomic.AddUint64(&m.droppedCount, 1)
-				return
-			}
 			if sub.isAsync {
 				m.queueEventHandler(sub, event)
 				continue
 			}
-			m.emitEvent(m.ctx, EventTypeMessageReceived, "memory-eventbus", map[string]interface{}{
-				"topic":           event.Type(),
-				"subscription_id": sub.id,
-			})
-			err := sub.handler(m.ctx, event)
-			if err != nil {
-				m.emitEvent(m.ctx, EventTypeMessageFailed, "memory-eventbus", map[string]interface{}{
-					"topic":           event.Type(),
-					"subscription_id": sub.id,
-					"error":           err.Error(),
-				})
-				slog.Error("Event handler failed", "error", err, "topic", event.Type())
+			if !m.claimDelivery(sub) {
+				atomic.AddUint64(&m.droppedCount, 1)
+				return
 			}
-			atomic.AddUint64(&m.deliveredCount, 1)
+			m.processEvent(sub, event)
 		}
 	}
 }
 
-// queueEventHandler adds an event handler to the worker pool
+// processEvent counts a callback attempt, including handler errors and a
+// panic unwinding to the existing goroutine recovery. This is not business
+// success or an exactly-once effect receipt.
+func (m *MemoryEventBus) processEvent(sub *memorySubscription, event Event) {
+	defer atomic.AddUint64(&m.deliveredCount, 1)
+	m.emitEvent(m.ctx, EventTypeMessageReceived, "memory-eventbus", map[string]interface{}{"topic": event.Type(), "subscription_id": sub.id})
+	if err := sub.handler(m.ctx, event); err != nil {
+		m.emitEvent(m.ctx, EventTypeMessageFailed, "memory-eventbus", map[string]interface{}{"topic": event.Type(), "subscription_id": sub.id, "error": err.Error()})
+		slog.Error("Event handler failed", "error", err, "topic", event.Type())
+	}
+}
+
 func (m *MemoryEventBus) queueEventHandler(sub *memorySubscription, event Event) {
+	// Admission is rechecked in the worker, not assumed from enqueuing the task.
 	select {
 	case m.workerPool <- func() {
-		// Emit message received event
-		m.emitEvent(m.ctx, EventTypeMessageReceived, "memory-eventbus", map[string]interface{}{
-			"topic":           event.Type(),
-			"subscription_id": sub.id,
-		})
-
-		// Process the event
-		err := sub.handler(m.ctx, event)
-
-		if err != nil {
-			// Emit message failed event for handler errors
-			m.emitEvent(m.ctx, EventTypeMessageFailed, "memory-eventbus", map[string]interface{}{
-				"topic":           event.Type(),
-				"subscription_id": sub.id,
-				"error":           err.Error(),
-			})
-			// Log error but continue processing
-			slog.Error("Event handler failed", "error", err, "topic", event.Type())
+		if !m.claimDelivery(sub) {
+			atomic.AddUint64(&m.droppedCount, 1)
+			return
 		}
-		// Count as delivered after processing (success or failure)
-		atomic.AddUint64(&m.deliveredCount, 1)
+		m.processEvent(sub, event)
 	}:
-		// Successfully queued; delivered count increment deferred until post-processing
 	default:
-		// Worker pool task queue is full, drop async processing (count as dropped)
 		atomic.AddUint64(&m.droppedCount, 1)
-		slog.Warn("Worker pool task queue full, dropping async event",
-			"topic", event.Type(),
-			"subscription_id", sub.id)
+		slog.Warn("Worker pool task queue full, dropping async event", "topic", event.Type(), "subscription_id", sub.id)
 	}
 }
 
@@ -582,8 +731,8 @@ func (m *MemoryEventBus) worker() {
 
 // drainSubscription counts any events still buffered in the subscriber channel
 // as dropped (at-most-once teardown contract, #112). It is safe only when
-// called from the owning handler goroutine on exit — that goroutine is the sole
-// reader of sub.eventCh, so there is no concurrent receiver to double-drain.
+// called from the owning handler after retirement and sender join — no future
+// send can pass admission, and the goroutine is the sole reader.
 func (m *MemoryEventBus) drainSubscription(sub *memorySubscription) {
 	for {
 		select {
@@ -602,34 +751,40 @@ func (m *MemoryEventBus) Stats() (delivered uint64, dropped uint64) {
 
 // storeEventHistory adds an event to the history, capping per-topic history to
 // MaxEventQueueSize entries to prevent unbounded memory growth under high volume.
-func (m *MemoryEventBus) storeEventHistory(event Event) {
+func (m *MemoryEventBus) storeEventHistory(topic string, when time.Time, event Event) {
 	m.historyMutex.Lock()
 	defer m.historyMutex.Unlock()
 
-	history := m.eventHistory[event.Type()]
+	history := m.eventHistory[topic]
 
 	// Evict oldest entry when at capacity (sliding-window / ring-buffer behaviour)
 	if len(history) >= m.config.MaxEventQueueSize {
 		history = history[len(history)-m.config.MaxEventQueueSize+1:]
 	}
 
-	m.eventHistory[event.Type()] = append(history, event)
+	m.eventHistory[topic] = append(history, memoryHistoryEntry{Event: event, when: when})
 }
 
-// startRetentionTimer starts a timer to clean up old events
-func (m *MemoryEventBus) startRetentionTimer() {
-	duration := 24 * time.Hour // Run cleanup once a day
-	m.retentionTimer = time.AfterFunc(duration, func() {
-		m.cleanupOldEvents()
-
-		// Restart timer only if the bus context is still live.
+// retentionLoop owns exactly its generation timer. Joining the loop before
+// restart prevents a retained old timer/callback from mutating a new generation.
+func (m *MemoryEventBus) retentionLoop(ctx context.Context, timer *time.Timer, cleanup func()) {
+	defer m.wg.Done()
+	defer timer.Stop()
+	for {
 		select {
-		case <-m.ctx.Done():
-			// Bus is stopping; do not reschedule.
-		default:
-			m.startRetentionTimer()
+		case <-ctx.Done():
+			return
+		case <-timer.C:
+			if ctx.Err() != nil {
+				return
+			}
+			cleanup()
+			if ctx.Err() != nil {
+				return
+			}
+			timer.Reset(24 * time.Hour)
 		}
-	})
+	}
 }
 
 // cleanupOldEvents removes events older than retention period
@@ -640,9 +795,9 @@ func (m *MemoryEventBus) cleanupOldEvents() {
 	defer m.historyMutex.Unlock()
 
 	for topic, events := range m.eventHistory {
-		filtered := make([]Event, 0, len(events))
+		filtered := make([]memoryHistoryEntry, 0, len(events))
 		for _, event := range events {
-			if event.Time().After(cutoff) {
+			if event.when.After(cutoff) {
 				filtered = append(filtered, event)
 			}
 		}
