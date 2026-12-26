@@ -84,6 +84,26 @@ modcli contract extract github.com/GoCodeAlone/modular
 modcli contract extract . -o contract.json -v
 ```
 
+### Extraction profile compatibility
+
+New contract JSON includes an `extraction_profile` identifying the extraction
+engine, revision and effective visibility options. Directory extraction now
+classifies actual matching type declarations independently of comments and
+includes package-level constructors. Equivalent declarations across platform
+files coalesce in source order; differing signatures refuse directory extraction.
+Use typed package extraction for a selected build configuration; its existing
+signature path is unchanged.
+
+Regenerate **both** saved contracts from their exact original source revisions
+with the same released modcli, extraction engine and visibility options before
+comparing. Mixed historical/new profiles, differing options/engines, or
+unsupported profiles are refused rather than guessing what a legacy artifact
+omitted or misclassified. Two unmarked historical artifacts retain their
+original comparison behavior; that is not proof the old extractor was
+complete. If an old source revision is unavailable, do not claim compatibility
+from a mixed pair or manually relabel the artifact. Existing git-ref and CI
+comparisons extract both sources using the same executable.
+
 ### `contract compare`
 
 Compares two API contract files and identifies differences.

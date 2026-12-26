@@ -11,11 +11,12 @@ import (
 
 // Define static errors
 var (
-	ErrNilContracts      = errors.New("contracts cannot be nil")
-	ErrUnsupportedFormat = errors.New("unsupported output format")
-	ErrNoPackagesFound   = errors.New("no packages found")
-	ErrNoGoPackagesFound = errors.New("no Go packages found in directory")
-	ErrPackageErrors     = errors.New("package compilation errors")
+	ErrNilContracts                   = errors.New("contracts cannot be nil")
+	ErrIncompatibleExtractionProfiles = errors.New("incompatible contract extraction profiles; regenerate both exact source revisions with the same extractor and options")
+	ErrUnsupportedFormat              = errors.New("unsupported output format")
+	ErrNoPackagesFound                = errors.New("no packages found")
+	ErrNoGoPackagesFound              = errors.New("no Go packages found in directory")
+	ErrPackageErrors                  = errors.New("package compilation errors")
 )
 
 // Differ handles comparing two API contracts
@@ -34,10 +35,30 @@ func NewDiffer() *Differ {
 	}
 }
 
+// Legacy unmarked artifacts may still be compared to each other using the
+// historical representation. Never compare a corrected artifact with one
+// whose extraction identity or visibility scope cannot be established.
+func compatibleExtractionProfiles(old, new string) bool {
+	if old != new {
+		return false
+	}
+	switch old {
+	case "", "go-types.v1;private=false", "go-types.v1;private=true",
+		"ast-directory.v2;private=false;tests=false", "ast-directory.v2;private=false;tests=true",
+		"ast-directory.v2;private=true;tests=false", "ast-directory.v2;private=true;tests=true":
+		return true
+	default:
+		return false
+	}
+}
+
 // Compare compares two contracts and returns the differences
 func (d *Differ) Compare(old, new *Contract) (*ContractDiff, error) {
 	if old == nil || new == nil {
 		return nil, ErrNilContracts
+	}
+	if !compatibleExtractionProfiles(old.ExtractionProfile, new.ExtractionProfile) {
+		return nil, ErrIncompatibleExtractionProfiles
 	}
 
 	diff := &ContractDiff{
