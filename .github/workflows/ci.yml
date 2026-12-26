@@ -34,6 +34,9 @@ jobs:
       - name: Test required module summary gate (offline)
         run: bash scripts/test-check-module-ci-summary.sh
 
+      - name: Test release contract classification (offline)
+        run: bash scripts/test-classify-release-contract.sh
+
       - name: Set up Go
         uses: actions/setup-go@v7
         with:
@@ -101,6 +104,11 @@ jobs:
         run: |
           cd cmd/modcli
           go test ./... -v -coverprofile=cli-coverage.txt -covermode=atomic -json >> cli-report.json
+
+      - name: Test release classification with actual modcli
+        run: |
+          go -C cmd/modcli build -o "$RUNNER_TEMP/modcli-release-classifier"
+          bash scripts/test-classify-release-contract.sh "$RUNNER_TEMP/modcli-release-classifier"
 
       - name: Upload CLI coverage reports to Codecov
         uses: codecov/codecov-action@303a32d7a59b442fa8d48b6a1cc6825c09c847a5 # v7.1.1

@@ -132,62 +132,29 @@ jobs:
           mkdir -p artifacts/contracts/prev artifacts/contracts/current artifacts/diffs
           if [ -n "$PREV_CONTRACT_REF" ]; then
             TMPDIR=$(mktemp -d)
-            git archive $PREV_CONTRACT_REF | tar -x -C "$TMPDIR"
-            mkdir -p "$TMPDIR/cmd/modcli" && cp cmd/modcli/modcli "$TMPDIR/cmd/modcli/modcli" || true
-            (cd "$TMPDIR" && ./cmd/modcli/modcli contract extract . -o core.json) || echo "Failed to extract previous contract"
-            [ -f "$TMPDIR/core.json" ] && mv "$TMPDIR/core.json" artifacts/contracts/prev/core.json
+            trap 'rm -rf -- "$TMPDIR"' EXIT
+            git archive "$PREV_CONTRACT_REF" | tar -x -C "$TMPDIR"
+            mkdir -p "$TMPDIR/cmd/modcli"
+            cp cmd/modcli/modcli "$TMPDIR/cmd/modcli/modcli"
+            (cd "$TMPDIR" && ./cmd/modcli/modcli contract extract . -o core.json)
+            mv "$TMPDIR/core.json" artifacts/contracts/prev/core.json
           fi
 
-          ./cmd/modcli/modcli contract extract . -o artifacts/contracts/current/core.json || echo "Failed to extract current contract"
+          ./cmd/modcli/modcli contract extract . -o artifacts/contracts/current/core.json
+          test -s artifacts/contracts/current/core.json
 
-          CHANGE_CLASS="none"; REASON="no contract changes"; BREAKING=0; ADDITIONS=0; MODIFICATIONS=0
+          CHANGE_CLASS="none"; REASON="initial baseline (no previous contract)"; BREAKING=0; ADDITIONS=0; MODIFICATIONS=0
           DIFF_MD_PATH="artifacts/diffs/core.md"; DIFF_JSON_PATH="artifacts/diffs/core.json"
-          if [ -f artifacts/contracts/prev/core.json ] && [ -f artifacts/contracts/current/core.json ]; then
-            echo "Generating contract diffs (markdown + json)..."
-            # Generate JSON diff first; capture exit for breaking changes detection
-            if ./cmd/modcli/modcli contract compare artifacts/contracts/prev/core.json artifacts/contracts/current/core.json -o "$DIFF_JSON_PATH" --format=json >/dev/null 2>&1; then
-              # No breaking changes (exit 0). Generate markdown for additions/modifications detail.
-              ./cmd/modcli/modcli contract compare artifacts/contracts/prev/core.json artifacts/contracts/current/core.json -o "$DIFF_MD_PATH" --format=markdown >/dev/null 2>&1 || true
-              if [ -s "$DIFF_JSON_PATH" ]; then
-                # Parse counts via jq if available, else fallback simple grep/length heuristics
-                if command -v jq >/dev/null 2>&1; then
-                  BREAKING=$(jq '.Summary.TotalBreakingChanges // 0' "$DIFF_JSON_PATH" 2>/dev/null || echo 0)
-                  ADDITIONS=$(jq '.Summary.TotalAdditions // 0' "$DIFF_JSON_PATH" 2>/dev/null || echo 0)
-                  MODIFICATIONS=$(jq '.Summary.TotalModifications // 0' "$DIFF_JSON_PATH" 2>/dev/null || echo 0)
-                else
-                  # Fallback: count occurrences in JSON text
-                  BREAKING=$(grep -c '"BreakingChanges"\s*:\s*\[' "$DIFF_JSON_PATH" || true)
-                  ADDITIONS=$(grep -c '"AddedItems"\s*:\s*\[' "$DIFF_JSON_PATH" || true)
-                  MODIFICATIONS=$(grep -c '"ModifiedItems"\s*:\s*\[' "$DIFF_JSON_PATH" || true)
-                fi
-              fi
-            else
-              echo "Breaking changes detected (non-zero exit)"
-              # Even if breaking, attempt to capture markdown for human-readable diff
-              ./cmd/modcli/modcli contract compare artifacts/contracts/prev/core.json artifacts/contracts/current/core.json -o "$DIFF_MD_PATH" --format=markdown >/dev/null 2>&1 || true
-              # JSON diff may still have been produced (exit non-zero because breaking). If present parse counts.
-              if [ -s "$DIFF_JSON_PATH" ]; then
-                if command -v jq >/dev/null 2>&1; then
-                  BREAKING=$(jq '.Summary.TotalBreakingChanges // 1' "$DIFF_JSON_PATH" 2>/dev/null || echo 1)
-                  ADDITIONS=$(jq '.Summary.TotalAdditions // 0' "$DIFF_JSON_PATH" 2>/dev/null || echo 0)
-                  MODIFICATIONS=$(jq '.Summary.TotalModifications // 0' "$DIFF_JSON_PATH" 2>/dev/null || echo 0)
-                else
-                  BREAKING=1
-                fi
-              else
-                BREAKING=1
-              fi
-            fi
-            if [ "$BREAKING" -gt 0 ]; then
-              CHANGE_CLASS="major"; REASON="breaking changes ($BREAKING)";
-            elif [ "$ADDITIONS" -gt 0 ]; then
-              CHANGE_CLASS="minor"; REASON="additive changes ($ADDITIONS additions, $MODIFICATIONS modifications)";
-            else
-              CHANGE_CLASS="none"; REASON="no API surface changes";
-            fi
-          else
-            echo "No previous contract found; treating as initial state"
-            CHANGE_CLASS="none"; REASON="initial baseline (no previous contract)";
+          if [ -n "$PREV_CONTRACT_REF" ]; then
+            classification=$(bash scripts/classify-release-contract.sh ./cmd/modcli/modcli \
+              artifacts/contracts/prev/core.json artifacts/contracts/current/core.json "$DIFF_JSON_PATH" "$DIFF_MD_PATH")
+            IFS=$'\t' read -r CHANGE_CLASS BREAKING ADDITIONS MODIFICATIONS <<< "$classification"
+            case "$CHANGE_CLASS" in
+              major) REASON="breaking changes ($BREAKING)" ;;
+              minor) REASON="additive changes ($ADDITIONS additions, $MODIFICATIONS modifications)" ;;
+              none) REASON="no API surface changes" ;;
+              *) echo "Unknown contract classification" >&2; exit 1 ;;
+            esac
           fi
           echo "Contract change classification: $CHANGE_CLASS ($REASON)"
           echo "breaking_changes=$BREAKING" >> $GITHUB_OUTPUT
