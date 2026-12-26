@@ -189,21 +189,40 @@ func TestMigrationReceiptAlreadyPresentAndReset(t *testing.T) {
 	}
 }
 
+type cyclicMigrationError struct{}
+
+func (cyclicMigrationError) Error() string   { return "cycle" }
+func (e cyclicMigrationError) Unwrap() error { return e }
+
 func TestMigrationFailureReceiptRequiresExactCause(t *testing.T) {
 	cause := errors.New("synthetic SQL failure")
 	wrapped := fmt.Errorf("failed to execute migration wanted: %w", cause)
+	double := fmt.Errorf("failed to run migration: %w", wrapped)
+	triple := fmt.Errorf("failed to run migration: %w", double)
+	deep := error(cause)
+	for i := 0; i < 9; i++ {
+		deep = fmt.Errorf("wrapper: %w", deep)
+	}
 	for _, tc := range []struct {
 		name    string
 		receipt string
 		err     error
 		valid   bool
 	}{
-		{"exact cause", cause.Error(), wrapped, true},
-		{"partial cause", "SQL failure", wrapped, false},
-		{"outer error", wrapped.Error(), wrapped, false},
-		{"missing receipt", "", wrapped, false},
+		{"single wrapper", cause.Error(), wrapped, true},
+		{"concrete service double wrapper", cause.Error(), double, true},
+		{"registered service triple wrapper", cause.Error(), triple, true},
+		{"partial cause", "SQL failure", triple, false},
+		{"intermediate cause", wrapped.Error(), triple, false},
+		{"service wrapper", double.Error(), triple, false},
+		{"outer error", triple.Error(), triple, false},
+		{"missing receipt", "", triple, false},
 		{"unwrapped error", cause.Error(), cause, false},
 		{"missing error", cause.Error(), nil, false},
+		{"joined causes", cause.Error(), fmt.Errorf("wrapped: %w", errors.Join(cause, errors.New("other"))), false},
+		{"single joined cause", cause.Error(), fmt.Errorf("wrapped: %w", errors.Join(cause)), false},
+		{"depth overflow", cause.Error(), deep, false},
+		{"cycle", "cycle", cyclicMigrationError{}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			err := validateMigrationFailureReceipt(migrationEventReceipt{Error: tc.receipt}, tc.err)

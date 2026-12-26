@@ -161,9 +161,22 @@ func (ctx *DatabaseBDDTestContext) theEventShouldContainFailureDetails() error {
 }
 
 func validateMigrationFailureReceipt(receipt migrationEventReceipt, migrationErr error) error {
-	cause := errors.Unwrap(migrationErr)
-	if cause == nil || receipt.Error == "" || receipt.Error != cause.Error() {
-		return fmt.Errorf("migration failure event does not describe the exact actual migration error cause")
+	// The observer receives the raw SQL error. The registered lazy service,
+	// concrete service and migration implementation add their own wrappers.
+	// Require the exact terminal cause of a bounded, unambiguous linear chain.
+	const maxWrappers = 8
+	for depth, cause := 0, migrationErr; cause != nil && depth <= maxWrappers; depth++ {
+		if _, joined := cause.(interface{ Unwrap() []error }); joined {
+			break
+		}
+		next := errors.Unwrap(cause)
+		if next == nil {
+			if depth > 0 && receipt.Error != "" && receipt.Error == cause.Error() {
+				return nil
+			}
+			break
+		}
+		cause = next
 	}
-	return nil
+	return fmt.Errorf("migration failure event does not describe the exact actual migration error cause")
 }
