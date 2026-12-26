@@ -335,7 +335,7 @@ func (m *MemoryEventBus) Publish(ctx context.Context, event Event) error {
 		return err
 	}
 	if err = ctx.Err(); err != nil {
-		return err
+		return fmt.Errorf("%w", err)
 	}
 	callerDone := ctx.Done()
 	// EventContext is caller-owned. Type/Time/SetTime may panic or reenter us.
@@ -415,7 +415,7 @@ func (m *MemoryEventBus) Publish(ctx context.Context, event Event) error {
 	}
 	// Zero recipients remains healthy success only while both contexts are live.
 	if err := ctx.Err(); err != nil {
-		return err
+		return fmt.Errorf("%w", err)
 	}
 	if err := genCtx.Err(); err != nil {
 		return errors.Join(ErrEventBusNotStarted, err)
@@ -425,7 +425,7 @@ func (m *MemoryEventBus) Publish(ctx context.Context, event Event) error {
 
 func publicationCanceled(ctx, genCtx context.Context, sub *memorySubscription) error {
 	if err := ctx.Err(); err != nil {
-		return err
+		return fmt.Errorf("%w", err)
 	}
 	if err := genCtx.Err(); err != nil {
 		return errors.Join(ErrEventBusNotStarted, err)
@@ -516,7 +516,7 @@ func (m *MemoryEventBus) subscribe(ctx context.Context, topic string, handler Ev
 		return nil, err
 	}
 	if err = ctx.Err(); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%w", err)
 	}
 	callerDone := ctx.Done()
 	m.lifecycleMu.Lock()
