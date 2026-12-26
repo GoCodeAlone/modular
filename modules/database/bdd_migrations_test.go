@@ -2,6 +2,7 @@ package database
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 )
@@ -21,56 +22,55 @@ func (ctx *DatabaseBDDTestContext) aDatabaseMigrationIsInitiated() error {
 	}
 
 	// Get the database service and set up event emission
-	if ctx.service != nil {
-		// Set the database module as the event emitter for the service
-		ctx.service.SetEventEmitter(ctx.module)
+	if ctx.service == nil {
+		return fmt.Errorf("database service unavailable")
+	}
+	// Set the database module as the event emitter for the service
+	ctx.service.SetEventEmitter(ctx.module)
 
-		// Create migrations table first
-		err := ctx.service.CreateMigrationsTable(context.Background())
-		if err != nil {
-			return fmt.Errorf("failed to create migrations table: %w", err)
-		}
+	// Create migrations table first
+	err := ctx.service.CreateMigrationsTable(context.Background())
+	if err != nil {
+		return fmt.Errorf("failed to create migrations table: %w", err)
+	}
 
-		// Run the migration - this should emit the migration started event
-		err = ctx.service.RunMigration(context.Background(), migration)
-		if err != nil {
-			ctx.lastError = err
-			return fmt.Errorf("migration failed: %w", err)
-		}
+	// Run the migration - this should emit the migration started event
+	err = ctx.service.RunMigration(context.Background(), migration)
+	if err != nil {
+		ctx.lastError = err
+		return fmt.Errorf("migration failed: %w", err)
 	}
 
 	return nil
 }
 
+// The module emits asynchronously; only a matching migration receipt can
+// satisfy the assertion. Use the same bounded event-driven wait for all
+// migration outcomes, rather than assuming immediate observer delivery.
+func (ctx *DatabaseBDDTestContext) awaitMigrationReceipt(eventType, id, version string) (migrationEventReceipt, error) {
+	if ctx.eventObserver == nil {
+		return migrationEventReceipt{}, fmt.Errorf("migration event observer unavailable")
+	}
+	deadline, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	receipt, err := ctx.eventObserver.waitForMigrationReceipt(deadline, eventType, id)
+	if err != nil {
+		return migrationEventReceipt{}, err
+	}
+	if receipt.Version != version {
+		return migrationEventReceipt{}, fmt.Errorf("migration %q event has wrong version %q", id, receipt.Version)
+	}
+	return receipt, nil
+}
+
 func (ctx *DatabaseBDDTestContext) aMigrationStartedEventShouldBeEmitted() error {
-	events := ctx.eventObserver.GetEvents()
-	for _, event := range events {
-		if event.Type() == EventTypeMigrationStarted {
-			return nil
-		}
-	}
-
-	eventTypes := make([]string, len(events))
-	for i, event := range events {
-		eventTypes[i] = event.Type()
-	}
-
-	return fmt.Errorf("event of type %s was not emitted. Captured events: %v", EventTypeMigrationStarted, eventTypes)
+	_, err := ctx.awaitMigrationReceipt(EventTypeMigrationStarted, "test-migration-001", "1.0.0")
+	return err
 }
 
 func (ctx *DatabaseBDDTestContext) theEventShouldContainMigrationMetadata() error {
-	events := ctx.eventObserver.GetEvents()
-	for _, event := range events {
-		if event.Type() == EventTypeMigrationStarted {
-			// Check that the event has migration metadata
-			data := event.Data()
-			if data == nil {
-				return fmt.Errorf("migration started event should contain metadata but data is nil")
-			}
-			return nil
-		}
-	}
-	return fmt.Errorf("migration started event not found to validate metadata")
+	_, err := ctx.awaitMigrationReceipt(EventTypeMigrationStarted, "test-migration-001", "1.0.0")
+	return err
 }
 
 func (ctx *DatabaseBDDTestContext) aDatabaseMigrationCompletesSuccessfully() error {
@@ -86,58 +86,36 @@ func (ctx *DatabaseBDDTestContext) aDatabaseMigrationCompletesSuccessfully() err
 	}
 
 	// Get the database service and set up event emission
-	if ctx.service != nil {
-		// Set the database module as the event emitter for the service
-		ctx.service.SetEventEmitter(ctx.module)
+	if ctx.service == nil {
+		return fmt.Errorf("database service unavailable")
+	}
+	// Set the database module as the event emitter for the service
+	ctx.service.SetEventEmitter(ctx.module)
 
-		// Create migrations table first
-		err := ctx.service.CreateMigrationsTable(context.Background())
-		if err != nil {
-			return fmt.Errorf("failed to create migrations table: %w", err)
-		}
+	// Create migrations table first
+	err := ctx.service.CreateMigrationsTable(context.Background())
+	if err != nil {
+		return fmt.Errorf("failed to create migrations table: %w", err)
+	}
 
-		// Run the migration - this should emit migration started and completed events
-		err = ctx.service.RunMigration(context.Background(), migration)
-		if err != nil {
-			ctx.lastError = err
-			return fmt.Errorf("migration failed: %w", err)
-		}
+	// Run the migration - this should emit migration started and completed events
+	err = ctx.service.RunMigration(context.Background(), migration)
+	if err != nil {
+		ctx.lastError = err
+		return fmt.Errorf("migration failed: %w", err)
 	}
 
 	return nil
 }
 
 func (ctx *DatabaseBDDTestContext) aMigrationCompletedEventShouldBeEmitted() error {
-	time.Sleep(100 * time.Millisecond) // Give time for async event emission
-
-	events := ctx.eventObserver.GetEvents()
-	for _, event := range events {
-		if event.Type() == EventTypeMigrationCompleted {
-			return nil
-		}
-	}
-
-	eventTypes := make([]string, len(events))
-	for i, event := range events {
-		eventTypes[i] = event.Type()
-	}
-
-	return fmt.Errorf("event of type %s was not emitted. Captured events: %v", EventTypeMigrationCompleted, eventTypes)
+	_, err := ctx.awaitMigrationReceipt(EventTypeMigrationCompleted, "test-migration-002", "1.1.0")
+	return err
 }
 
 func (ctx *DatabaseBDDTestContext) theEventShouldContainMigrationResults() error {
-	events := ctx.eventObserver.GetEvents()
-	for _, event := range events {
-		if event.Type() == EventTypeMigrationCompleted {
-			// Check that the event has migration results
-			data := event.Data()
-			if data == nil {
-				return fmt.Errorf("migration completed event should contain results but data is nil")
-			}
-			return nil
-		}
-	}
-	return fmt.Errorf("migration completed event not found to validate results")
+	_, err := ctx.awaitMigrationReceipt(EventTypeMigrationCompleted, "test-migration-002", "1.1.0")
+	return err
 }
 
 func (ctx *DatabaseBDDTestContext) aDatabaseMigrationFailsWithErrors() error {
@@ -152,49 +130,40 @@ func (ctx *DatabaseBDDTestContext) aDatabaseMigrationFailsWithErrors() error {
 		Up:      true,
 	}
 
-	// Get the database service and set up event emission
-	if ctx.service != nil {
-		// Set the database module as the event emitter for the service
-		ctx.service.SetEventEmitter(ctx.module)
-
-		// Run the migration - this should fail and emit migration failed event
-		err := ctx.service.RunMigration(context.Background(), migration)
-		if err != nil {
-			// This is expected - the migration should fail
-			ctx.lastError = err
-		}
+	if ctx.service == nil {
+		return fmt.Errorf("database service unavailable")
 	}
-
+	ctx.service.SetEventEmitter(ctx.module)
+	if err := ctx.service.CreateMigrationsTable(context.Background()); err != nil {
+		return fmt.Errorf("failed to prepare migrations table: %w", err)
+	}
+	// The operation itself must fail. A matching event is not a substitute for
+	// the actual error; a successful migration would be a broken fixture.
+	err := ctx.service.RunMigration(context.Background(), migration)
+	if err == nil {
+		return fmt.Errorf("expected migration %q to fail", migration.ID)
+	}
+	ctx.lastError = err
 	return nil
 }
 
 func (ctx *DatabaseBDDTestContext) aMigrationFailedEventShouldBeEmitted() error {
-	events := ctx.eventObserver.GetEvents()
-	for _, event := range events {
-		if event.Type() == EventTypeMigrationFailed {
-			return nil
-		}
-	}
-
-	eventTypes := make([]string, len(events))
-	for i, event := range events {
-		eventTypes[i] = event.Type()
-	}
-
-	return fmt.Errorf("event of type %s was not emitted. Captured events: %v", EventTypeMigrationFailed, eventTypes)
+	_, err := ctx.awaitMigrationReceipt(EventTypeMigrationFailed, "test-migration-fail", "1.2.0")
+	return err
 }
 
 func (ctx *DatabaseBDDTestContext) theEventShouldContainFailureDetails() error {
-	events := ctx.eventObserver.GetEvents()
-	for _, event := range events {
-		if event.Type() == EventTypeMigrationFailed {
-			// Check that the event has failure details
-			data := event.Data()
-			if data == nil {
-				return fmt.Errorf("migration failed event should contain failure details but data is nil")
-			}
-			return nil
-		}
+	receipt, err := ctx.awaitMigrationReceipt(EventTypeMigrationFailed, "test-migration-fail", "1.2.0")
+	if err != nil {
+		return err
 	}
-	return fmt.Errorf("migration failed event not found to validate failure details")
+	return validateMigrationFailureReceipt(receipt, ctx.lastError)
+}
+
+func validateMigrationFailureReceipt(receipt migrationEventReceipt, migrationErr error) error {
+	cause := errors.Unwrap(migrationErr)
+	if cause == nil || receipt.Error == "" || receipt.Error != cause.Error() {
+		return fmt.Errorf("migration failure event does not describe the exact actual migration error cause")
+	}
+	return nil
 }

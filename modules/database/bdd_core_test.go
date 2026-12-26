@@ -3,11 +3,9 @@ package database
 import (
 	"context"
 	"database/sql"
-	"sync"
 	"testing"
 
 	"github.com/GoCodeAlone/modular"
-	cloudevents "github.com/cloudevents/sdk-go/v2"
 	"github.com/cucumber/godog"
 	_ "modernc.org/sqlite" // Import pure-Go SQLite driver for BDD tests (works with CGO_DISABLED)
 )
@@ -24,45 +22,6 @@ type DatabaseBDDTestContext struct {
 	healthStatus    bool
 	eventObserver   *TestEventObserver
 	connectionError error
-}
-
-// TestEventObserver captures events for BDD testing
-type TestEventObserver struct {
-	mu     sync.RWMutex
-	events []cloudevents.Event
-	id     string
-}
-
-func newTestEventObserver() *TestEventObserver {
-	return &TestEventObserver{
-		id: "test-observer-database",
-	}
-}
-
-func (o *TestEventObserver) OnEvent(ctx context.Context, event cloudevents.Event) error {
-	clone := event.Clone()
-	o.mu.Lock()
-	o.events = append(o.events, clone)
-	o.mu.Unlock()
-	return nil
-}
-
-func (o *TestEventObserver) ObserverID() string {
-	return o.id
-}
-
-func (o *TestEventObserver) GetEvents() []cloudevents.Event {
-	o.mu.RLock()
-	defer o.mu.RUnlock()
-	events := make([]cloudevents.Event, len(o.events))
-	copy(events, o.events)
-	return events
-}
-
-func (o *TestEventObserver) Reset() {
-	o.mu.Lock()
-	o.events = nil
-	o.mu.Unlock()
 }
 
 func (ctx *DatabaseBDDTestContext) resetContext() {
