@@ -172,7 +172,7 @@ func (app *ObservableApplication) GetObservers() []ObserverInfo {
 
 // RegisterModule registers a module and emits CloudEvent
 func (app *ObservableApplication) RegisterModule(module Module) {
-	if !app.StdApplication.registerModule(module) {
+	if !app.registerModule(module) {
 		return
 	}
 

@@ -48,6 +48,8 @@ func (k startupCleanupKind) String() string {
 		return "drain"
 	case startupStop:
 		return "stop"
+	case startupUnowned:
+		return "unowned"
 	default:
 		return "unowned"
 	}
@@ -211,6 +213,8 @@ func (op *startupCleanupOperation) retrySafe() bool {
 	case startupStop:
 		_, ok := op.owner.module.(FailedStartStopRetrySafe)
 		return ok
+	case startupUnowned:
+		return false
 	default:
 		return false
 	}
@@ -240,6 +244,9 @@ func (op *startupCleanupOperation) invoke(ctx context.Context) {
 			r.err = op.owner.module.(Drainable).PreStop(ctx)
 		case startupStop:
 			r.err = op.owner.module.(Stoppable).Stop(ctx)
+		case startupUnowned:
+			r.err = ErrFailedStartCleanupPending
+			r.unknown = true
 		default:
 			r.err = ErrFailedStartCleanupPending
 			r.unknown = true
@@ -286,19 +293,10 @@ func (app *StdApplication) resumeFailedStartCleanup() error {
 	drainCtx, drainCancel := context.WithTimeout(context.Background(), drainBudget)
 	defer drainCancel()
 	var stopCtx context.Context
-	var stopCancel context.CancelFunc
-	defer func() {
-		if stopCancel != nil {
-			stopCancel()
-		}
-	}()
 	var errs []error
 	contextFor := func(kind startupCleanupKind) context.Context {
 		if kind == startupDrain {
 			return drainCtx
-		}
-		if stopCtx == nil {
-			stopCtx, stopCancel = context.WithTimeout(context.Background(), 30*time.Second)
 		}
 		if app.Phase() != PhaseStopping {
 			app.setPhase(PhaseStopping)
@@ -312,6 +310,11 @@ func (app *StdApplication) resumeFailedStartCleanup() error {
 		op := &recovery.ops[i]
 		if op.flight == nil {
 			continue
+		}
+		if op.kind != startupDrain && stopCtx == nil {
+			var cancel context.CancelFunc
+			stopCtx, cancel = context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
 		}
 		ctx := contextFor(op.kind)
 		if !op.observe(ctx) {
@@ -327,6 +330,11 @@ func (app *StdApplication) resumeFailedStartCleanup() error {
 		op := &recovery.ops[i]
 		if !op.unresolved() && i != observed {
 			continue
+		}
+		if op.kind != startupDrain && stopCtx == nil {
+			var cancel context.CancelFunc
+			stopCtx, cancel = context.WithTimeout(context.Background(), 30*time.Second)
+			defer cancel()
 		}
 		ctx := contextFor(op.kind)
 		if op.unknown {
