@@ -40,3 +40,23 @@ func TestVersionInfo(t *testing.T) {
 	version := cmd.PrintVersion()
 	assert.Contains(t, version, "Modular CLI v")
 }
+
+// The public CLI uses Cobra's version template before the root Run function.
+// Release qualification must test this exact user-facing behavior; build
+// provenance is verified separately from the command's output.
+func TestRootVersionOutput(t *testing.T) {
+	oldVersion, oldCommit, oldDate, oldExit := cmd.Version, cmd.Commit, cmd.Date, cmd.OsExit
+	t.Cleanup(func() {
+		cmd.Version, cmd.Commit, cmd.Date, cmd.OsExit = oldVersion, oldCommit, oldDate, oldExit
+	})
+	cmd.Version, cmd.Commit, cmd.Date = "1.1.0", "signed-source-placeholder", "2026-12-26"
+	cmd.OsExit = func(int) { t.Error("unexpected process exit during version command") }
+
+	root := cmd.NewRootCommand()
+	var output bytes.Buffer
+	root.SetOut(&output)
+	root.SetErr(&output)
+	root.SetArgs([]string{"--version"})
+	assert.NoError(t, root.Execute())
+	assert.Equal(t, "modcli version 1.1.0\n", output.String())
+}
