@@ -106,6 +106,8 @@ The `generate module` command creates the following files:
 - `README.md` - Documentation for your module
 - `go.mod` - Go module file
 
+New standalone modules use the explicitly qualified Modular release `github.com/GoCodeAlone/modular v1.15.1` and require Go 1.26 or newer. An existing generated-directory `go.mod` is not overwritten. The standalone generation test builds and tests against the published module without a repository checkout replacement; updating the supported pin requires that test to pass.
+
 ### For Config
 
 The `generate config` command creates:

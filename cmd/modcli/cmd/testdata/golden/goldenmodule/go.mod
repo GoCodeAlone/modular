@@ -3,7 +3,7 @@ module example.com/goldenmodule
 go 1.26
 
 require (
-	github.com/GoCodeAlone/modular v1.6.0
+	github.com/GoCodeAlone/modular v1.15.1
 	github.com/stretchr/testify v1.11.1
 )
 

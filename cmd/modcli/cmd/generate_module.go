@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors" // Added
 	"fmt"
+	"go/version"
 	"log/slog" // Added
 	"os"
 	"os/exec"
@@ -30,6 +31,21 @@ var (
 	errParentGoModNotFound  = errors.New("parent go.mod file not found")
 	errGitDirectoryNotFound = errors.New(".git directory not found in any parent directory")
 )
+
+// Generated standalone modules target an explicitly qualified published
+// Modular release, not an unverified latest version or a repository checkout.
+const (
+	generatedModularModulePath = "github.com/GoCodeAlone/modular"
+	generatedModularVersion    = "v1.15.1"
+	generatedModuleGoFloor     = "1.26"
+)
+
+func generatedModuleGoVersion(detected string) string {
+	if !version.IsValid("go"+detected) || version.Compare("go"+detected, "go"+generatedModuleGoFloor) < 0 {
+		return generatedModuleGoFloor
+	}
+	return detected
+}
 
 // ModuleOptions contains the configuration for generating a new module
 type ModuleOptions struct {
@@ -1543,10 +1559,10 @@ func generateGoModFile(outputDir string, options *ModuleOptions) error {
 	}
 	goVersion, errGoVer := getGoVersion()
 	if errGoVer != nil {
-		slog.Warn("Could not detect Go version, using default 1.25", "error", errGoVer)
-		goVersion = "1.25" // Updated fallback to current project baseline
+		slog.Warn("Could not detect Go version, using supported floor", "floor", generatedModuleGoFloor, "error", errGoVer)
+		goVersion = ""
 	}
-	if err := newModFile.AddGoStmt(goVersion); err != nil {
+	if err := newModFile.AddGoStmt(generatedModuleGoVersion(goVersion)); err != nil {
 		return fmt.Errorf("failed to add go statement: %w", err)
 	}
 	// Add toolchain directive if needed/desired
@@ -1556,7 +1572,7 @@ func generateGoModFile(outputDir string, options *ModuleOptions) error {
 	// }
 
 	// Add requirements (adjust versions as needed)
-	if err := newModFile.AddRequire("github.com/GoCodeAlone/modular", "v1.6.0"); err != nil {
+	if err := newModFile.AddRequire(generatedModularModulePath, generatedModularVersion); err != nil {
 		return fmt.Errorf("failed to add modular requirement: %w", err)
 	}
 	if options.GenerateTests {
@@ -1625,15 +1641,15 @@ func generateGoldenGoMod(options *ModuleOptions, goModPath string) error {
 	modulePath := fmt.Sprintf("example.com/%s", options.PackageName)
 	goModContent := fmt.Sprintf(`module %s
 
-	go 1.25
+	go %s
 
 	require (
-		github.com/GoCodeAlone/modular v1.6.0
+		%s %s
 		github.com/stretchr/testify v1.11.0
 	)
 
-	replace github.com/GoCodeAlone/modular => ../../../../../../
-	`, modulePath)
+	replace %s => ../../../../../../
+	`, modulePath, generatedModuleGoFloor, generatedModularModulePath, generatedModularVersion, generatedModularModulePath)
 	err := os.WriteFile(goModPath, []byte(goModContent), 0600)
 	if err != nil {
 		return fmt.Errorf("failed to write golden go.mod file: %w", err)

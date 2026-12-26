@@ -2,15 +2,17 @@ package cmd_test
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"go/format"
+	"go/version"
 	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
-	"text/template"
+	"time"
 
 	"encoding/json"
 
@@ -18,6 +20,7 @@ import (
 	"github.com/pelletier/go-toml/v2"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/mod/modfile"
 	"gopkg.in/yaml.v3"
 )
 
@@ -738,31 +741,25 @@ func diffFiles(content1, content2 []byte) (string, error) {
 	return string(output), nil
 }
 
-// TestGenerateModuleCompiles checks if the generated module compiles correctly with a real project
+// TestGenerateModuleCompiles exercises the actual generator against a published
+// Modular release without a checkout replacement, workspace or rewritten go.mod.
 func TestGenerateModuleCompiles(t *testing.T) {
-	// Create a temporary directory for the test
-	testDir, err := os.MkdirTemp("", "modcli-compile-test-*")
-	require.NoError(t, err)
-	defer os.RemoveAll(testDir)
-
-	// Create a subdirectory for the module
-	moduleName := "TestCompile"
-	moduleDir := filepath.Join(testDir, strings.ToLower(moduleName))
-	err = os.MkdirAll(moduleDir, 0755)
-	require.NoError(t, err)
-
-	// Save original setOptionsFn
+	standalone := t.TempDir()
+	t.Chdir(standalone)
+	t.Setenv("GOWORK", "off")
+	t.Setenv("GOTOOLCHAIN", "local")
+	// Deliberately supply alternate Go configuration, but never execute an
+	// alternate manifest or overlay. Child commands must use clean settings.
+	poisonEnv := filepath.Join(standalone, "poison-go.env")
+	require.NoError(t, os.WriteFile(poisonEnv, []byte("GOFLAGS=-overlay=poison.json\n"), 0600))
+	t.Setenv("GOENV", poisonEnv)
+	t.Setenv("GOFLAGS", "-modfile=poison.mod")
+	t.Setenv("GOENV", "off")
+	t.Setenv("GOFLAGS", "")
 	origSetOptionsFn := cmd.SetOptionsFn
-	defer func() {
-		cmd.SetOptionsFn = origSetOptionsFn
-	}()
-
-	// Set up the options directly
+	t.Cleanup(func() { cmd.SetOptionsFn = origSetOptionsFn })
 	cmd.SetOptionsFn = func(options *cmd.ModuleOptions) bool {
-		// Basic module properties
 		options.PackageName = strings.ToLower(options.ModuleName)
-
-		// Module feature options
 		options.HasConfig = true
 		options.IsTenantAware = true
 		options.HasDependencies = true
@@ -771,137 +768,95 @@ func TestGenerateModuleCompiles(t *testing.T) {
 		options.ProvidesServices = true
 		options.RequiresServices = true
 		options.GenerateTests = true
-
-		// Config options
 		options.ConfigOptions.TagTypes = []string{"yaml", "json", "toml"}
 		options.ConfigOptions.GenerateSample = true
-
-		// Add config fields
 		options.ConfigOptions.Fields = []cmd.ConfigField{
-			{
-				Name:         "Config1",
-				Type:         "string",
-				IsRequired:   true,
-				DefaultValue: "value1",
-				Description:  "Description",
-				Tags:         []string{"yaml", "json", "toml"},
-			},
+			{Name: "Config1", Type: "string", IsRequired: true, DefaultValue: "value1", Description: "Description"},
+			{Name: "Nested", Type: "NestedConfig", IsNested: true, NestedFields: []cmd.ConfigField{{Name: "Enabled", Type: "bool", DefaultValue: "true"}}},
 		}
-
-		return true // Return true to indicate we've handled the options
+		return true
 	}
-
-	// Create the command
 	moduleCmd := cmd.NewGenerateModuleCommand()
 	buf := new(bytes.Buffer)
 	moduleCmd.SetOut(buf)
 	moduleCmd.SetErr(buf)
-
-	// Set up args
-	moduleCmd.SetArgs([]string{
-		"--name", moduleName,
-		"--output", moduleDir,
-	})
-
-	// Execute the command
-	err = moduleCmd.Execute()
-	require.NoError(t, err, "Module generation failed: %s", buf.String())
-
-	// Verify the generated module
-	packageDir := filepath.Join(moduleDir, strings.ToLower(moduleName))
-
-	// Verify that the module.go file exists
-	moduleFile := filepath.Join(packageDir, "module.go")
-	require.FileExists(t, moduleFile, "module.go file should be generated")
-
-	content, err := os.ReadFile(moduleFile)
-	require.NoError(t, err, "Failed to read module.go file")
-	require.NotEmpty(t, content, "module.go file should not be empty")
-
-	// Create a go.mod file with a replace directive pointing to the parent modular library
+	moduleCmd.SetArgs([]string{"--name", "Standalone", "--output", standalone})
+	require.NoError(t, moduleCmd.Execute(), "Module generation failed: %s", buf.String())
+	packageDir := filepath.Join(standalone, "standalone")
 	goModPath := filepath.Join(packageDir, "go.mod")
-	goModContent := `module example.com/testcompile
-
-go 1.21
-
-require (
-	github.com/GoCodeAlone/modular v1
-)
-`
-
-	err = os.WriteFile(goModPath, []byte(goModContent), 0644)
-	require.NoError(t, err, "Failed to create go.mod file")
-
-	mainContent := `package testcompile
-
-import (
-	"fmt"
-	"os"
-	"log"
-	"log/slog"
-
-	"github.com/GoCodeAlone/modular"
-)
-
-// Example function showing how to use the module
-func main() {
-	app := modular.NewStdApplication(
-		modular.NewStdConfigProvider(nil),
-		slog.New(slog.NewTextHandler(
-			os.Stdout,
-			&slog.HandlerOptions{},
-		)),
-	)
-
-	m := New{{.ModuleName}}Module()
-	app.RegisterModule(m)
-	
-	if err := app.Run(); err != nil {
-		log.Fatalf("Failed to run application: %v", err)
-	}
-
-	fmt.Println("Module registered successfully")
-}
-`
-	tmpl, err := template.New("module").Parse(mainContent)
+	// Verify actual child process settings before dependency resolution, not
+	// just the manifest on disk. An inherited -modfile/-overlay must not
+	// silently substitute another source or dependency graph.
+	ctxEnv, cancelEnv := context.WithTimeout(t.Context(), time.Minute)
+	commandEnv := exec.CommandContext(ctxEnv, "go", "env", "-json", "GOENV", "GOFLAGS", "GOMOD", "GOWORK")
+	commandEnv.Dir = packageDir
+	envOutput, err := commandEnv.CombinedOutput()
+	cancelEnv()
+	require.NoError(t, err, "generated module Go environment: %s", envOutput)
+	var selectedEnv struct{ GOENV, GOFLAGS, GOMOD, GOWORK string }
+	require.NoError(t, json.Unmarshal(envOutput, &selectedEnv))
+	require.Empty(t, selectedEnv.GOENV, "Go reports an empty configuration path when GOENV=off")
+	require.Equal(t, "off", os.Getenv("GOENV"))
+	require.Empty(t, selectedEnv.GOFLAGS)
+	require.Equal(t, "off", selectedEnv.GOWORK)
+	canonicalManifest, err := filepath.EvalSymlinks(goModPath)
 	require.NoError(t, err)
-
-	// Create output file
-	outputFile := filepath.Join(packageDir, "main.go")
-	file, err := os.Create(outputFile)
-	require.NoError(t, err, "Failed to create main file")
-	defer file.Close()
-
-	// Execute template
-	err = tmpl.Execute(file, &struct{ ModuleName string }{moduleName})
+	canonicalSelected, err := filepath.EvalSymlinks(selectedEnv.GOMOD)
 	require.NoError(t, err)
-
-	// Run go mod tidy to update dependencies
-	tidyCmd := exec.Command("go", "mod", "tidy")
-	tidyCmd.Dir = packageDir
-	tidyOutput, tidyErr := tidyCmd.CombinedOutput()
-	if tidyErr != nil {
-		t.Logf("Warning: go mod tidy reported an issue: %v\nOutput: %s", tidyErr, string(tidyOutput))
-		// We'll continue anyway since some errors might be expected in test environments
-	}
-
-	// Try to compile it
-	buildCmd := exec.Command("go", "build", "-o", "/dev/null", "./...")
-	buildCmd.Dir = packageDir
-	buildOutput, buildErr := buildCmd.CombinedOutput()
-
-	if buildErr != nil {
-		// Check if this is a common error related to test environments
-		outputStr := string(buildOutput)
-		if strings.Contains(outputStr, "go mod tidy") ||
-			strings.Contains(outputStr, "cannot find module") ||
-			strings.Contains(outputStr, "reading go.mod") {
-			t.Logf("Note: Build failed with expected test environment error: %v\nOutput: %s", buildErr, outputStr)
-			// This is not a test failure, just a limitation of the test environment
-		} else {
-			t.Fatalf("Failed to compile the generated module: %v\nOutput: %s", buildErr, outputStr)
+	require.Equal(t, canonicalManifest, canonicalSelected)
+	contents, err := os.ReadFile(goModPath)
+	require.NoError(t, err)
+	manifest, err := modfile.Parse(goModPath, contents, nil)
+	require.NoError(t, err)
+	require.Empty(t, manifest.Replace, "standalone generation must not inherit a checkout replacement")
+	require.NotNil(t, manifest.Go)
+	require.GreaterOrEqual(t, version.Compare("go"+manifest.Go.Version, "go1.26"), 0)
+	assertPin := func(m *modfile.File) {
+		t.Helper()
+		var pins []string
+		for _, dep := range m.Require {
+			require.NotContains(t, dep.Mod.Path, "github.com/CrisisTextLine/modular")
+			if dep.Mod.Path == "github.com/GoCodeAlone/modular" {
+				pins = append(pins, dep.Mod.Version)
+			}
 		}
-	} else {
-		t.Logf("Successfully compiled the generated module")
+		require.Equal(t, []string{"v1.15.1"}, pins, "exact published supported module pin")
+		require.Empty(t, m.Replace)
 	}
+	assertPin(manifest)
+	configSource, err := os.ReadFile(filepath.Join(packageDir, "config.go"))
+	require.NoError(t, err)
+	require.Contains(t, string(configSource), "type NestedConfig struct")
+	require.Contains(t, string(configSource), "Enabled bool")
+	for _, args := range [][]string{{"mod", "tidy"}, {"test", "./..."}, {"build", "./..."}} {
+		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Minute)
+		command := exec.CommandContext(ctx, "go", args...)
+		command.Dir = packageDir
+		output, err := command.CombinedOutput()
+		cancel()
+		require.NoError(t, err, "standalone go %v: %s", args, output)
+	}
+	contents, err = os.ReadFile(goModPath)
+	require.NoError(t, err)
+	manifest, err = modfile.Parse(goModPath, contents, nil)
+	require.NoError(t, err)
+	assertPin(manifest)
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	command := exec.CommandContext(ctx, "go", "list", "-m", "-json", "github.com/GoCodeAlone/modular")
+	command.Dir = packageDir
+	output, err := command.CombinedOutput()
+	require.NoError(t, err, "published module metadata: %s", output)
+	var selected struct {
+		Path      string
+		Version   string
+		GoVersion string
+		Replace   *struct{ Path string }
+	}
+	require.NoError(t, json.Unmarshal(output, &selected))
+	require.Equal(t, "github.com/GoCodeAlone/modular", selected.Path)
+	require.Equal(t, "v1.15.1", selected.Version)
+	require.Nil(t, selected.Replace)
+	require.GreaterOrEqual(t, version.Compare("go"+manifest.Go.Version, "go"+selected.GoVersion), 0)
+	t.Logf("standalone generated module passed tidy, test and build with published %s %s (Go %s; no replacement)", selected.Path, selected.Version, selected.GoVersion)
 }
