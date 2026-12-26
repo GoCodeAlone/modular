@@ -95,8 +95,10 @@ grep -Fq 'verification.verified==true' "$workflow"
 grep -Fq 'git fetch --tags --no-recurse-submodules origin' "$workflow"
 # shellcheck disable=SC2016
 grep -Fq 'cmp -s "$plan"' "$workflow"
-grep -Fq 'scripts/cli-release-artifact.sh record' "$workflow"
-grep -Fq 'scripts/cli-release-artifact.sh verify-set' "$workflow"
+# shellcheck disable=SC2016
+grep -Fq 'scripts/cli-release-artifact.sh record "$native" "$EXPECTED_GOOS" "$EXPECTED_GOARCH" "$GITHUB_SHA" "$RELEASE_VERSION"' "$workflow"
+# shellcheck disable=SC2016
+grep -Fq 'scripts/cli-release-artifact.sh verify-set "$artifacts" "$GITHUB_SHA" "$RELEASE_VERSION"' "$workflow"
 if grep -Eq '^  push:|git (tag|push)|cli-v\*|releaseType|GITHUB_REF#refs/tags' "$workflow"; then exit 1; fi
 package_line=$(grep -n 'Check and package artifacts before creating tag' "$workflow" | cut -d: -f1)
 # Literal shell source assertions; do not expand RELEASE_TAG in this test.

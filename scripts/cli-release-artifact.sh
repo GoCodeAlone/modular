@@ -7,8 +7,10 @@ fail() { printf '%s\n' "$1" >&2; exit 1; }
 module=github.com/GoCodeAlone/modular/cmd/modcli
 
 check_artifact() {
-    local mode=$1 dir=$2 os=$3 arch=$4 sha=$5 filename asset binary receipt size digest info expected
+    local mode=$1 dir=$2 os=$3 arch=$4 sha=$5 version=$6 filename asset binary receipt size digest info expected version_output
     [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || fail 'invalid artifact source identity'
+    [[ ${#version} -le 64 && "$version" =~ ^v[01]\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || fail 'invalid artifact release version'
+    version_output="modcli version ${version#v}"
     case "$os/$arch" in
         linux/amd64) asset=modcli-linux-amd64; filename=modcli ;;
         windows/amd64) asset=modcli-windows-amd64.exe; filename=modcli.exe ;;
@@ -40,24 +42,44 @@ check_artifact() {
            and setting("GOOS";$os) and setting("GOARCH";$arch) and setting("vcs";"git")
            and setting("vcs.revision";$sha) and setting("vcs.modified";"false"))
     ' <<<"$info" >/dev/null || fail 'CLI binary build identity mismatch'
-    expected=$(jq -nc --arg file "$filename" --arg os "$os" --arg arch "$arch" --arg sha "$sha" --arg digest "$digest" --argjson size "$size" '{file:$file,goos:$os,goarch:$arch,source:$sha,sha256:$digest,size:$size}')
+    if [[ "$mode" == record ]]; then
+        # Cobra's pinned default version template consumes --version before
+        # the root Run function. Validate the exact real CLI output, not the
+        # unreachable PrintVersion helper. Compare raw stdout bytes (shell
+        # substitution discards NUL and trailing LF); only Windows may use
+        # one CRLF. Separate, empty stderr and success are mandatory.
+        (
+            capture=$(mktemp -d)
+            trap 'rm -rf -- "$capture"' EXIT
+            "$binary" --version > "$capture/stdout" 2> "$capture/stderr" || fail 'native CLI version command failed'
+            [[ ! -s "$capture/stderr" ]] || fail 'native CLI version command produced stderr'
+            if ! cmp -s "$capture/stdout" <(printf '%s\n' "$version_output"); then
+                if [[ "$os" != windows ]] || ! cmp -s "$capture/stdout" <(printf '%s\r\n' "$version_output"); then
+                    fail 'native CLI version output mismatch'
+                fi
+            fi
+        )
+    fi
+    # The publisher recomputes the canonical expected version and exact bytes
+    # from the same trusted build receipt, without executing a download.
+    expected=$(jq -nc --arg file "$filename" --arg os "$os" --arg arch "$arch" --arg sha "$sha" --arg digest "$digest" --argjson size "$size" --arg version "$version" --arg output "$version_output" '{file:$file,goos:$os,goarch:$arch,source:$sha,sha256:$digest,size:$size,release_version:$version,version_output:$output}')
     if [[ "$mode" == record ]]; then
         (umask 077; set -o noclobber; printf '%s\n' "$expected" > "$receipt")
     else
         cmp -s <(printf '%s\n' "$expected") "$receipt" || fail 'downloaded binary/receipt mismatch'
     fi
-    printf 'cli_artifact=%s platform=%s/%s source=%s sha256=%s size=%s\n' "$mode" "$os" "$arch" "$sha" "$digest" "$size"
+    printf 'cli_artifact=%s platform=%s/%s source=%s sha256=%s size=%s version=%s\n' "$mode" "$os" "$arch" "$sha" "$digest" "$size" "$version"
 }
 
 case "${1:-}" in
-    record) [[ $# == 5 ]]; check_artifact "$@" ;;
+    record) [[ $# == 6 ]]; check_artifact "$@" ;;
     verify-set)
-        [[ $# == 3 && -d "$2" && ! -L "$2" ]] || fail 'invalid downloaded artifact root'
+        [[ $# == 4 && -d "$2" && ! -L "$2" ]] || fail 'invalid downloaded artifact root'
         entries=("$2"/*)
         [[ ${#entries[@]} == 3 ]] || fail 'unexpected downloaded artifact inventory'
-        check_artifact verify "$2/modcli-linux-amd64" linux amd64 "$3"
-        check_artifact verify "$2/modcli-windows-amd64.exe" windows amd64 "$3"
-        check_artifact verify "$2/modcli-darwin-arm64" darwin arm64 "$3"
+        check_artifact verify "$2/modcli-linux-amd64" linux amd64 "$3" "$4"
+        check_artifact verify "$2/modcli-windows-amd64.exe" windows amd64 "$3" "$4"
+        check_artifact verify "$2/modcli-darwin-arm64" darwin arm64 "$3" "$4"
         ;;
     *) fail 'invalid artifact operation' ;;
 esac

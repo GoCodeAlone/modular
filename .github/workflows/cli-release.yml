@@ -118,9 +118,7 @@ jobs:
           native="$(cd "$RUNNER_TEMP"; pwd -P)/$ASSET_NAME"
           mkdir "$native"
           go build -v -buildvcs=true -ldflags "-X github.com/GoCodeAlone/modular/cmd/modcli/cmd.Version=${RELEASE_VERSION#v} -X github.com/GoCodeAlone/modular/cmd/modcli/cmd.Commit=$GITHUB_SHA -X github.com/GoCodeAlone/modular/cmd/modcli/cmd.Date=$(date -u +'%Y-%m-%d')" -o "$native/$ARTIFACT_NAME" .
-          reported=$("$native/$ARTIFACT_NAME" --version | tr -d '\r')
-          [[ "$reported" == "Modular CLI $RELEASE_VERSION (commit: $GITHUB_SHA, built on: "*")" ]]
-          bash ../../scripts/cli-release-artifact.sh record "$native" "$EXPECTED_GOOS" "$EXPECTED_GOARCH" "$GITHUB_SHA"
+          bash ../../scripts/cli-release-artifact.sh record "$native" "$EXPECTED_GOOS" "$EXPECTED_GOARCH" "$GITHUB_SHA" "$RELEASE_VERSION"
       - name: Upload exact native artifact
         uses: actions/upload-artifact@v7
         with:
@@ -163,12 +161,14 @@ jobs:
         with:
           path: ${{ runner.temp }}/modcli-artifacts
       - name: Check and package artifacts before creating tag
+        env:
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
         run: |
           set -euo pipefail
           artifacts="$RUNNER_TEMP/modcli-artifacts"
           dist="$RUNNER_TEMP/modcli-dist"
           mkdir "$dist"
-          bash scripts/cli-release-artifact.sh verify-set "$artifacts" "$GITHUB_SHA"
+          bash scripts/cli-release-artifact.sh verify-set "$artifacts" "$GITHUB_SHA" "$RELEASE_VERSION"
           chmod +x "$artifacts/modcli-linux-amd64/modcli" "$artifacts/modcli-darwin-arm64/modcli"
           tar -czf "$dist/modcli-linux-amd64.tar.gz" -C "$artifacts/modcli-linux-amd64" modcli
           ( cd "$artifacts/modcli-windows-amd64.exe"; zip "$dist/modcli-windows-amd64.exe.zip" modcli.exe )
