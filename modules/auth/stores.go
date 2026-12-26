@@ -8,7 +8,7 @@ import (
 	"time"
 )
 
-// MemoryUserStore implements UserStore using in-memory storage. The legacy
+// MemoryUserStore implements UserStore interface using in-memory storage. The legacy
 // constructor retains caller-owned pointers; prefer NewSnapshotMemoryUserStore
 // for detached ownership. The mode is fixed at construction.
 type MemoryUserStore struct {
