@@ -21,27 +21,57 @@ env:
   GO_VERSION: '^1.26'
 
 jobs:
+  inventory:
+    name: Inventory Examples
+    runs-on: ubuntu-latest
+    outputs:
+      examples: ${{ steps.inventory.outputs.examples }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Validate exact example inventory
+        id: inventory
+        shell: bash
+        run: |
+          set -euo pipefail
+          expected=(
+            advanced-logging
+            base-config-example
+            basic-app
+            feature-flag-proxy
+            health-aware-reverse-proxy
+            http-client
+            instance-aware-db
+            logger-reconfiguration
+            logmasker-example
+            multi-engine-eventbus
+            multi-tenant-app
+            nats-eventbus
+            observer-demo
+            observer-pattern
+            reverse-proxy
+            testing-scenarios
+            verbose-debug
+          )
+          actual=$(find examples -mindepth 1 -maxdepth 1 -type d -print | LC_ALL=C sort)
+          expected_paths=$(printf 'examples/%s\n' "${expected[@]}")
+          if [ "$actual" != "$expected_paths" ]; then
+            echo "Example directory inventory differs from supported startup cases" >&2
+            exit 1
+          fi
+          for name in "${expected[@]}"; do
+            test -f "examples/$name/go.mod"
+          done
+          matrix=$(jq -cn '$ARGS.positional' --args "${expected[@]}")
+          printf 'examples=%s\n' "$matrix" >> "$GITHUB_OUTPUT"
+
   validate-examples:
     name: Validate Examples
     runs-on: ubuntu-latest
+    needs: inventory
     strategy:
+      fail-fast: false
       matrix:
-        example: 
-          - basic-app
-          - reverse-proxy
-          - http-client
-          - advanced-logging
-          - multi-tenant-app
-          - instance-aware-db
-          - verbose-debug
-          - feature-flag-proxy
-          - testing-scenarios
-          - observer-pattern
-          - health-aware-reverse-proxy
-          - multi-engine-eventbus
-          - nats-eventbus
-          - logmasker-example
-          - logger-reconfiguration
+        example: ${{ fromJSON(needs.inventory.outputs.examples) }}
     steps:
       - name: Checkout code
         uses: actions/checkout@v7
@@ -63,17 +93,44 @@ jobs:
             exit 1
           fi
           
-          if [ ! -f "config.yaml" ]; then
-            echo "❌ Missing config.yaml in ${{ matrix.example }}"
-            exit 1
-          fi
-          
-          if [ ! -f "main.go" ] && [ ! -f "$(basename $(pwd)).go" ]; then
+          case "${{ matrix.example }}" in
+            base-config-example)
+              test -f config/base/default.yaml
+              for environment in dev staging prod; do
+                test -f "config/environments/$environment/overrides.yaml"
+              done
+              ;;
+            observer-demo)
+              # This example uses builder defaults and has no config.yaml.
+              ;;
+            *)
+              test -f config.yaml
+              ;;
+          esac
+
+          if [ ! -f "main.go" ] && [ ! -f "$(basename "$(pwd)").go" ]; then
             echo "❌ Missing main Go file in ${{ matrix.example }}"
             exit 1
           fi
           
           echo "✅ Required files found in ${{ matrix.example }}"
+
+      - name: Verify go.mod configuration
+        run: |
+          cd examples/${{ matrix.example }}
+          expected_name="${{ matrix.example }}"
+          if [ "$expected_name" = base-config-example ]; then
+            expected_name=github.com/GoCodeAlone/modular/examples/base-config-example
+          fi
+          GOWORK=off go mod edit -json | jq -e --arg expected_name "$expected_name" '
+            .Module.Path == $expected_name and
+            ([.Replace[]? | select(.Old.Path == "github.com/GoCodeAlone/modular")] | length) == 1 and
+            any(.Replace[]?; .Old.Path == "github.com/GoCodeAlone/modular" and
+              (.Old.Version // "") == "" and (.New.Version // "") == "" and
+              (.New.Path == "../.." or .New.Path == "../../"))
+          ' >/dev/null
+          GOWORK=off go mod edit -json ../../go.mod | jq -e '.Module.Path == "github.com/GoCodeAlone/modular"' >/dev/null
+          echo "Go module and local Modular replacement verified"
 
       - name: Build example
         run: |
@@ -168,7 +225,7 @@ jobs:
             echo "🧪 Testing testing-scenarios with validation scripts..."
             
             # Make scripts executable
-            chmod +x *.sh
+            chmod +x ./*.sh
             
             # Run the demo script (includes comprehensive testing)
             echo "Running demo.sh for rapid validation..."
@@ -231,7 +288,7 @@ jobs:
             # Test that unreachable backend triggers circuit breaker (simplified test)
             echo "Testing circuit breaker functionality..."
             # Make 3 requests to unreachable API to trigger circuit breaker
-            for i in {1..3}; do
+            for _ in {1..3}; do
               curl -s http://localhost:8080/api/unreachable > /dev/null || true
             done
             
@@ -250,6 +307,47 @@ jobs:
             
             kill $PID 2>/dev/null || true
             
+          elif [ "${{ matrix.example }}" = "base-config-example" ]; then
+            # Finite configuration merge, using only the checked-in synthetic dev fixture.
+            timeout 30s ./example dev > app.log 2>&1
+            grep -Fxq '=== Final Configuration ===' app.log
+            grep -Fxq 'App Name: Base Config Example' app.log
+            grep -Fxq 'Environment: development' app.log
+            grep -Fxq '  caching: disabled' app.log
+            grep -Fxq '=== Configuration Summary ===' app.log
+            echo "base-config-example merged base and dev overrides successfully"
+
+          elif [ "${{ matrix.example }}" = "observer-demo" ]; then
+            if timeout --kill-after=5s 30s ./example > app.log 2>&1; then
+              : # The normal completion and lifecycle assertions below are mandatory.
+            else
+              rc=$?
+              if [ "$rc" -eq 1 ] && grep -Fq 'Failed to initialize application' app.log &&
+                grep -Fq 'failed to register observer: %!w(<nil>)' app.log; then
+                echo "::error::observer-demo known nil-wrap startup failure (rc=1)"
+              else
+                printf '::error::observer-demo unknown startup failure (rc=%s)\n' "$rc"
+              fi
+              exit 1
+            fi
+            grep -Fq 'Observer demo completed successfully' app.log
+            grep -Fq 'Custom Observer: Received event [com.modular.application.after.start]' app.log
+            echo "observer-demo lifecycle and completion verified"
+
+          elif [ "${{ matrix.example }}" = "logmasker-example" ]; then
+            # Derive the existing synthetic password canary from the example source.
+            # Never print the canary or app.log, including on failure.
+            canary=$(sed -nE 's/^[[:space:]]*"password", "([A-Za-z0-9]+)",[[:space:]]*\/\/ Will be redacted$/\1/p' main.go)
+            [[ "$canary" =~ ^[A-Za-z0-9]+$ ]]
+            timeout 30s ./example > app.log 2>&1
+            grep -Fq 'Example completed!' app.log
+            grep -Eq 'User authentication.*password \[REDACTED\]' app.log
+            if grep -Fq -- "$canary" app.log; then
+              echo "logmasker-example leaked its synthetic canary" >&2
+              exit 1
+            fi
+            echo "logmasker-example completed and masked the synthetic canary"
+
           elif [ "${{ matrix.example }}" = "observer-pattern" ]; then
             # Observer pattern example needs to complete its demo and show success message
             echo "🔍 Testing observer-pattern example completion..."
@@ -444,63 +542,39 @@ jobs:
               echo "❌ ${{ matrix.example }} failed to start or crashed immediately"
               exit 1
             fi
+          else
+            echo "Unsupported example startup case" >&2
+            exit 1
           fi
           
           echo "✅ ${{ matrix.example }} startup test passed"
 
-      - name: Verify go.mod configuration
-        run: |
-          cd examples/${{ matrix.example }}
-          
-          echo "🔍 Verifying go.mod configuration for ${{ matrix.example }}..."
-          
-          # Check that replace directives point to correct local paths
-          if ! grep -q "replace.*=> \.\./\.\." go.mod; then
-            echo "❌ Missing or incorrect replace directive in ${{ matrix.example }}/go.mod"
-            echo "Expected: replace github.com/GoCodeAlone/modular => ../.."
-            cat go.mod
-            exit 1
-          fi
-          
-          # Verify module name matches directory
-          MODULE_NAME=$(grep "^module " go.mod | awk '{print $2}')
-          EXPECTED_NAME="${{ matrix.example }}"
-          
-          if [ "$MODULE_NAME" != "$EXPECTED_NAME" ]; then
-            echo "❌ Module name mismatch in ${{ matrix.example }}"
-            echo "Expected: $EXPECTED_NAME"
-            echo "Found: $MODULE_NAME"
-            exit 1
-          fi
-          
-          echo "✅ go.mod configuration verified for ${{ matrix.example }}"
 
   examples-overview:
     name: Examples Overview
     runs-on: ubuntu-latest
-    needs: validate-examples
+    needs: [inventory, validate-examples]
     steps:
       - name: Checkout code
         uses: actions/checkout@v7
 
       - name: Generate examples summary
+        env:
+          VALIDATED_EXAMPLES: ${{ needs.inventory.outputs.examples }}
         run: |
-          echo "# 📋 Examples Validation Summary" >> $GITHUB_STEP_SUMMARY
-          echo "" >> $GITHUB_STEP_SUMMARY
-          echo "All examples have been validated successfully!" >> $GITHUB_STEP_SUMMARY
-          echo "" >> $GITHUB_STEP_SUMMARY
-          echo "## 🎯 Validated Examples" >> $GITHUB_STEP_SUMMARY
-          echo "" >> $GITHUB_STEP_SUMMARY
-          
-          cd examples
-          for example in */; do
-            example=${example%/}
-            echo "- **$example**: ✅ Build and startup tests passed" >> $GITHUB_STEP_SUMMARY
-          done
-          
-          echo "" >> $GITHUB_STEP_SUMMARY
-          echo "## 🧪 Test Coverage" >> $GITHUB_STEP_SUMMARY
-          echo "- Structure validation: ✅" >> $GITHUB_STEP_SUMMARY
-          echo "- Build verification: ✅" >> $GITHUB_STEP_SUMMARY  
-          echo "- Startup testing: ✅" >> $GITHUB_STEP_SUMMARY
-          echo "- Configuration validation: ✅" >> $GITHUB_STEP_SUMMARY
+          set -euo pipefail
+          jq -e 'type == "array" and length > 0 and all(.[]; type == "string")' <<< "$VALIDATED_EXAMPLES" >/dev/null
+          {
+            echo "# Examples Validation Summary"
+            echo
+            echo "All examples in the validated inventory passed."
+            echo
+            echo "## Validated Examples"
+            jq -r '.[] | "- **\(.)**: Build and startup tests passed"' <<< "$VALIDATED_EXAMPLES"
+            echo
+            echo "## Test Coverage"
+            echo "- Structure validation: passed"
+            echo "- Build verification: passed"
+            echo "- Startup testing: passed"
+            echo "- Configuration validation: passed"
+          } >> "$GITHUB_STEP_SUMMARY"
