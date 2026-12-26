@@ -9,7 +9,7 @@ sha="${GITHUB_SHA:?expected source SHA is required}"
 repo="${GITHUB_REPOSITORY:?repository is required}"
 [[ "$repo" == GoCodeAlone/modular ]]
 [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
-[[ "$tag" =~ ^(modules/[a-z][a-z0-9-]*/)?v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+[[ "$tag" =~ ^(modules/[a-z][a-z0-9-]*/)?v[0-9]+\.[0-9]+\.[0-9]+$ || "$tag" =~ ^cmd/modcli/v[01]\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
 [[ "${GITHUB_REF:-}" == refs/heads/main ]]
 [[ "$(git rev-parse HEAD)" == "$sha" ]]
 git diff --quiet

@@ -10,12 +10,12 @@ fail() { printf '%s\n' "$1" >&2; exit 1; }
 tag=$1
 sha=$2
 [[ "$sha" =~ ^[0-9a-f]{40}$ && ${#tag} -le 128 ]] || fail 'invalid release identity'
-[[ "$tag" =~ ^(modules/[a-z][a-z0-9-]*/)?v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || fail 'invalid canonical release tag'
+[[ "$tag" =~ ^(modules/[a-z][a-z0-9-]*/)?v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ || "$tag" =~ ^cmd/modcli/v[01]\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] || fail 'invalid canonical release tag'
 repo=GoCodeAlone/modular
 version=${tag##*/}
 major=${version#v}; major=${major%%.*}
 subdir=''
-if [[ "$tag" == modules/* ]]; then subdir=${tag%/*}; fi
+if [[ "$tag" == modules/* || "$tag" == cmd/modcli/* ]]; then subdir=${tag%/*}; fi
 module=github.com/GoCodeAlone/modular
 manifest=go.mod
 proxy_path=github.com/%21go%21code%21alone/modular
