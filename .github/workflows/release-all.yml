@@ -288,25 +288,16 @@ jobs:
           gh release create "$CURR" --title "Modular $CURR" --notes-file changelog.md --repo ${{ github.repository }} --latest
           URL=$(gh release view "$CURR" --json url --jq .url)
           echo "release_url=$URL" >> $GITHUB_OUTPUT
-      - name: Re-announce to Go proxy
+      - name: Verify published core in Go proxy
         if: steps.ensure.outputs.release_url
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           CURR=$(git tag -l 'v*' | grep -v '/' | sort -V | tail -n1 || true)
           [ -z "$CURR" ] && exit 0
-          
-          # Extract major version
-          MAJOR_VERSION="${CURR#v}"
-          MAJOR_VERSION="${MAJOR_VERSION%%.*}"
-          
-          # Construct correct module path with version suffix for v2+
-          if [ "$MAJOR_VERSION" -ge 2 ]; then
-            MODULE_NAME="github.com/GoCodeAlone/modular/v${MAJOR_VERSION}"
-          else
-            MODULE_NAME="github.com/GoCodeAlone/modular"
-          fi
-          
-          GOPROXY=proxy.golang.org go list -m ${MODULE_NAME}@${CURR}
+          SOURCE_SHA=$(git rev-parse --verify --end-of-options "${CURR}^{commit}")
+          bash scripts/verify-go-proxy-release.sh "$CURR" "$SOURCE_SHA"
 
   ensure-modules:
     needs: detect
@@ -339,23 +330,14 @@ jobs:
             [ -z "$M" ] && continue
             TAG=$(git tag -l "modules/${M}/v*" | sort -V | tail -n1 || true)
             [ -z "$TAG" ] && { echo "Module $M has no tags yet; skipping."; continue; }
-            VER=${TAG##*/}
-            
-            # Extract major version and construct correct module path
-            MAJOR_VERSION="${VER#v}"
-            MAJOR_VERSION="${MAJOR_VERSION%%.*}"
-            if [ "$MAJOR_VERSION" -ge 2 ]; then
-              MOD_PATH="github.com/GoCodeAlone/modular/modules/${M}/v${MAJOR_VERSION}"
-            else
-              MOD_PATH="github.com/GoCodeAlone/modular/modules/${M}"
-            fi
-            
+            SOURCE_SHA=$(git rev-parse --verify --end-of-options "${TAG}^{commit}")
+
             if gh release view "$TAG" >/dev/null 2>&1; then
               echo "Release exists for $TAG"
               URL=$(gh release view "$TAG" --json url --jq .url || echo '')
               [ -n "$URL" ] && echo "$M $URL" >> urls.txt
-              # Re-announce existing tag to Go proxy
-              GOPROXY=proxy.golang.org go list -m ${MOD_PATH}@${VER} || echo "Re-announce failed for ${M}@${VER}"
+              # Verify the already-published canonical version; no false green.
+              bash scripts/verify-go-proxy-release.sh "$TAG" "$SOURCE_SHA"
               continue
             fi
             PREV=$(git tag -l "modules/${M}/v*" | sort -V | tail -n2 | head -n1 || echo '')
@@ -381,8 +363,8 @@ jobs:
               fi
             } > changelog.md
             gh release create "$TAG" --title "${M} ${TAG##*/}" --notes-file changelog.md --repo ${{ github.repository }} --latest=false
-            # Announce newly created tag
-            GOPROXY=proxy.golang.org go list -m ${MOD_PATH}@${VER} || echo "Announce failed for ${M}@${VER}"
+            # Verify the canonical published version without recreating its tag.
+            bash scripts/verify-go-proxy-release.sh "$TAG" "$SOURCE_SHA"
             URL=$(gh release view "$TAG" --json url --jq .url || echo '')
             [ -n "$URL" ] && echo "$M $URL" >> urls.txt
           done
