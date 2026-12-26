@@ -136,7 +136,7 @@ run_case() {
     export CASE=$1 TAG=$2
     expected=$3 expected_curl=$4 expected_download=$5 expected_sleep=$6
     export VERSION=${TAG##*/} SUBDIR='' MODULE=github.com/GoCodeAlone/modular MANIFEST=go.mod PROXY_PATH=github.com/%21go%21code%21alone/modular
-    if [[ "$TAG" == modules/* ]]; then
+    if [[ "$TAG" == modules/* || "$TAG" == cmd/modcli/* ]]; then
         SUBDIR=${TAG%/*}; MODULE="$MODULE/$SUBDIR"; MANIFEST="$SUBDIR/go.mod"; PROXY_PATH="$PROXY_PATH/$SUBDIR"
     fi
     major=${VERSION#v}; major=${major%%.*}
@@ -156,6 +156,14 @@ run_case() {
 }
 run_case success v1.15.1 0 1 1 0
 run_case success modules/auth/v1.24.1 0 1 1 0
+run_case success cmd/modcli/v1.1.0 0 1 1 0
+run_case wrong_manifest_module cmd/modcli/v1.1.0 1 0 0 0
+run_case wrong_subdir cmd/modcli/v1.1.0 1 1 0 0
+run_case pending cmd/modcli/v1.1.0 75 6 0 5
+run_case invalid cmd/modcli/v2.0.0 1 0 0 0
+[[ ! -s "$CALLS" ]]
+run_case invalid modcli/v1.1.0 1 0 0 0
+[[ ! -s "$CALLS" ]]
 run_case success modules/reverseproxy/v2.13.2 0 1 1 0
 run_case rich_response modules/reverseproxy/v2.13.2 0 1 1 0
 for case in transient_404 transient_429 transient_503 transient_timeout; do run_case "$case" modules/reverseproxy/v2.13.2 0 2 1 1; done
@@ -168,7 +176,7 @@ run_case invalid modules/reverseproxy/v2.13.2-rc 1 0 0 0
 run_case invalid 'modules/reverseproxy/v2.13.2?redirect' 1 0 0 0
 [[ ! -s "$CALLS" ]]
 # Verify source-level integration stays read-only and avoids false-green announce.
-for file in release module-release release-all; do grep -q 'scripts/verify-go-proxy-release.sh' "$root/.github/workflows/$file.yml"; done
+for file in release module-release release-all cli-release; do grep -q 'scripts/verify-go-proxy-release.sh' "$root/.github/workflows/$file.yml"; done
 if grep -q 'go list -m' "$root/.github/workflows/module-release.yml"; then exit 1; fi
 if grep -q 'go list -m.*|| echo' "$root/.github/workflows/release-all.yml"; then exit 1; fi
 verify="$root/.github/workflows/verify-go-proxy-release.yml"

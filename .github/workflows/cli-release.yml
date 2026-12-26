@@ -1,141 +1,75 @@
 name: Build and Release CLI
-run-name: Release CLI ${{ github.event.inputs.version || github.event.inputs.releaseType }}
+run-name: Release CLI ${{ inputs.version }}
 
 on:
-  push:
-    tags:
-      - 'cli-v*'
   workflow_dispatch:
     inputs:
       version:
-        description: 'Version to release (leave blank for auto-increment)'
-        required: false
-        type: string
-      releaseType:
-        description: 'Release type'
+        description: 'Explicit stable version (v0.x.y or v1.x.y)'
         required: true
-        type: choice
-        options:
-          - patch
-          - minor
-          - major
-        default: 'patch'
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: canonical-cli-release
+  cancel-in-progress: false
 
 env:
   GO_VERSION: '^1.26'
+  GOWORK: 'off'
 
-permissions:
-  contents: write
-      
 jobs:
   prepare:
-    name: Prepare Release
+    if: github.ref == 'refs/heads/main'
+    name: Prepare Release (read-only)
     runs-on: ubuntu-latest
     outputs:
-      version: ${{ steps.determine_version.outputs.version }}
-      tag: ${{ steps.determine_version.outputs.tag }}
+      version: ${{ steps.plan.outputs.version }}
+      tag: ${{ steps.plan.outputs.tag }}
+      previous_tag: ${{ steps.plan.outputs.previous_tag }}
+      tag_census: ${{ steps.plan.outputs.tag_census }}
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v7
+      - uses: actions/checkout@v7
         with:
+          ref: ${{ github.sha }}
           fetch-depth: 0
-
-      - name: Determine version
-        id: determine_version
-        run: |
-          # Determine if we're triggered by tag or manual workflow
-          if [[ "${{ github.event_name }}" == "push" && "${{ github.ref_type }}" == "tag" ]]; then
-            # We're triggered by a tag push
-            VERSION="${GITHUB_REF#refs/tags/cmd/modcli/v}"
-            echo "Using version from tag: $VERSION"
-          else
-            # We're triggered by workflow_dispatch, need to calculate version
-            # Find the latest tag for the CLI
-            LATEST_TAG=$(git tag -l "cmd/modcli/v*" | sort -V | tail -n1 || echo "")
-            echo "Latest tag: $LATEST_TAG"
-            
-            if [ -z "$LATEST_TAG" ]; then
-              # No existing tag, start with v0.0.0
-              CURRENT_VERSION="v0.0.0"
-              echo "No previous version found, starting with v0.0.0"
-            else
-              CURRENT_VERSION=$(echo $LATEST_TAG | sed "s|cmd/modcli/||")
-              echo "Current version: $CURRENT_VERSION"
-            fi
-          
-            # Remove the 'v' prefix for semver calculations
-            CURRENT_VERSION_NUM=$(echo $CURRENT_VERSION | sed 's/^v//')
-            
-            # Extract the parts
-            MAJOR=$(echo $CURRENT_VERSION_NUM | cut -d. -f1)
-            MINOR=$(echo $CURRENT_VERSION_NUM | cut -d. -f2)
-            PATCH=$(echo $CURRENT_VERSION_NUM | cut -d. -f3)
-            
-            # Calculate next version based on release type
-            if [ "${{ github.event.inputs.releaseType }}" == "major" ]; then
-              VERSION="v$((MAJOR + 1)).0.0"
-            elif [ "${{ github.event.inputs.releaseType }}" == "minor" ]; then
-              VERSION="v${MAJOR}.$((MINOR + 1)).0"
-            else
-              VERSION="v${MAJOR}.${MINOR}.$((PATCH + 1))"
-            fi
-            
-            # Use manual version if provided
-            if [ -n "${{ github.event.inputs.version }}" ]; then
-              MANUAL_VERSION="${{ github.event.inputs.version }}"
-              # Ensure the 'v' prefix
-              if [[ $MANUAL_VERSION != v* ]]; then
-                MANUAL_VERSION="v${MANUAL_VERSION}"
-              fi
-              VERSION="${MANUAL_VERSION}"
-            fi
-            
-            echo "Calculated version: ${VERSION}"
-          fi
-          
-          # Set outputs
-          echo "version=${VERSION}" >> $GITHUB_OUTPUT
-          echo "tag=cmd/modcli/${VERSION}" >> $GITHUB_OUTPUT
-      
-      - name: Create tag if needed
-        if: ${{ github.event_name == 'workflow_dispatch' }}
-        run: |
-          echo "Creating tag ${{ steps.determine_version.outputs.tag }}"
-          git config --local user.email "action@github.com"
-          git config --local user.name "GitHub Action"
-          git tag ${{ steps.determine_version.outputs.tag }} ${{ github.sha }}
-          git push origin ${{ steps.determine_version.outputs.tag }}
+          persist-credentials: false
+      - name: Determine canonical tag without creating it
+        id: plan
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_VERSION: ${{ inputs.version }}
+        run: bash scripts/prepare-cli-release.sh "$RELEASE_VERSION"
 
   test:
     name: Run CLI Tests
     needs: prepare
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v7
-
-      - name: Set up Go
-        uses: actions/setup-go@v7
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-go@v7
         with:
           go-version: ${{ env.GO_VERSION }}
           check-latest: true
-          cache: true
-
+          cache-dependency-path: cmd/modcli/go.sum
       - name: Get dependencies
+        working-directory: cmd/modcli
         run: |
-          cd cmd/modcli
           go mod download
           go mod verify
-
-      - name: Run CLI tests
+      - name: Test CLI including standalone generated-module smoke
+        working-directory: cmd/modcli
+        env:
+          CGO_ENABLED: '1'
+          GORACE: halt_on_error=1
         run: |
-          cd cmd/modcli
-          export CGO_ENABLED=1
-          export GORACE=halt_on_error=1
-          go test ./... -v -race
-
+          set -euo pipefail
+          go test ./... -json -race -count=1 | tee "$RUNNER_TEMP/modcli-test.json"
+          jq -se '[.[] | select(.Package=="github.com/GoCodeAlone/modular/cmd/modcli/cmd" and .Test=="TestGenerateModuleCompiles")] | ([.[]|select(.Action=="run")]|length)==1 and ([.[]|select(.Action=="pass")]|length)==1 and ([.[]|select(.Action=="skip" or .Action=="fail")]|length)==0 and any(.[]; .Action=="output" and (.Output|contains("standalone generated module passed tidy, test and build with published"))) ' "$RUNNER_TEMP/modcli-test.json" > /dev/null
 
   build:
     name: Build CLI
@@ -143,120 +77,146 @@ jobs:
     runs-on: ${{ matrix.os }}
     strategy:
       matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
         include:
           - os: ubuntu-latest
+            goos: linux
+            goarch: amd64
             artifact_name: modcli
             asset_name: modcli-linux-amd64
           - os: windows-latest
+            goos: windows
+            goarch: amd64
             artifact_name: modcli.exe
             asset_name: modcli-windows-amd64.exe
           - os: macos-latest
+            goos: darwin
+            goarch: arm64
             artifact_name: modcli
             asset_name: modcli-darwin-arm64
-
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v7
-
-      - name: Set up Go
-        uses: actions/setup-go@v7
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: actions/setup-go@v7
         with:
           go-version: ${{ env.GO_VERSION }}
-          cache: true
-
-      - name: Build
-        run: |
-          cd cmd/modcli
-          go build -v -ldflags "-X github.com/GoCodeAlone/modular/cmd/modcli/cmd.Version=${{ needs.prepare.outputs.version }} -X github.com/GoCodeAlone/modular/cmd/modcli/cmd.Commit=${{ github.sha }} -X github.com/GoCodeAlone/modular/cmd/modcli/cmd.Date=$(date +'%Y-%m-%d')" -o ${{ matrix.artifact_name }}
+          cache-dependency-path: cmd/modcli/go.sum
+      - name: Build exact native platform
+        working-directory: cmd/modcli
         shell: bash
-
-      - name: Upload artifact
+        env:
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+          EXPECTED_GOOS: ${{ matrix.goos }}
+          EXPECTED_GOARCH: ${{ matrix.goarch }}
+          ARTIFACT_NAME: ${{ matrix.artifact_name }}
+          ASSET_NAME: ${{ matrix.asset_name }}
+        run: |
+          set -euo pipefail
+          test "$(go env GOOS)" = "$EXPECTED_GOOS"
+          test "$(go env GOARCH)" = "$EXPECTED_GOARCH"
+          native="$(cd "$RUNNER_TEMP"; pwd -P)/$ASSET_NAME"
+          mkdir "$native"
+          go build -v -buildvcs=true -ldflags "-X github.com/GoCodeAlone/modular/cmd/modcli/cmd.Version=${RELEASE_VERSION#v} -X github.com/GoCodeAlone/modular/cmd/modcli/cmd.Commit=$GITHUB_SHA -X github.com/GoCodeAlone/modular/cmd/modcli/cmd.Date=$(date -u +'%Y-%m-%d')" -o "$native/$ARTIFACT_NAME" .
+          reported=$("$native/$ARTIFACT_NAME" --version | tr -d '\r')
+          [[ "$reported" == "Modular CLI $RELEASE_VERSION (commit: $GITHUB_SHA, built on: "*")" ]]
+          bash ../../scripts/cli-release-artifact.sh record "$native" "$EXPECTED_GOOS" "$EXPECTED_GOARCH" "$GITHUB_SHA"
+      - name: Upload exact native artifact
         uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.asset_name }}
-          path: cmd/modcli/${{ matrix.artifact_name }}
+          path: ${{ runner.temp }}/${{ matrix.asset_name }}/
+          if-no-files-found: error
 
   release:
-    name: Create Release
-    runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/main'
+    name: Create canonical Release
     needs: [prepare, test, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v7
+      - uses: actions/checkout@v7
         with:
-          fetch-depth: 0  # Fetch all history for changelog generation
-
-      - name: Generate changelog
-        id: changelog
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: false
+      - name: Generate changelog from prior canonical tag
+        env:
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+          PREVIOUS_TAG: ${{ needs.prepare.outputs.previous_tag }}
         run: |
-          # Get the current tag
-          CURRENT_TAG="${{ needs.prepare.outputs.tag }}"
-          VERSION="${{ needs.prepare.outputs.version }}"
-          
-          # Find the previous tag for modcli to use as starting point for changelog
-          PREV_TAG=$(git tag -l "cli-v*" | grep -v "$CURRENT_TAG" | sort -V | tail -n1 || echo "")
-          
-          echo "Current tag: $CURRENT_TAG, version: $VERSION"
-          echo "Previous tag: $PREV_TAG"
-          
-          # Generate changelog by looking at commits that touched the modcli directory
-          if [ -z "$PREV_TAG" ]; then
-            echo "No previous modcli tag found, including all history for modcli"
-            CHANGELOG=$(git log --pretty=format:"- %s (%h)" -- "cmd/modcli")
+          set -euo pipefail
+          notes="$RUNNER_TEMP/modcli-changelog.md"
+          printf '# Modular CLI %s\n\n## Changes\n\n' "$RELEASE_VERSION" > "$notes"
+          if [[ -z "$PREVIOUS_TAG" ]]; then
+            git log --pretty=format:'- %s (%h)' HEAD -- cmd/modcli >> "$notes"
           else
-            echo "Generating changelog from $PREV_TAG to $CURRENT_TAG"
-            CHANGELOG=$(git log --pretty=format:"- %s (%h)" ${PREV_TAG}..HEAD -- "cmd/modcli")
+            git log --pretty=format:'- %s (%h)' "$PREVIOUS_TAG..HEAD" -- cmd/modcli >> "$notes"
           fi
-          
-          # If no specific changes found for modcli
-          if [ -z "$CHANGELOG" ]; then
-            CHANGELOG="- No specific changes to modcli since last release"
-          fi
-          
-          # Save changelog to a file with version info
-          echo "# Modular CLI ${VERSION}" > changelog.md
-          echo "" >> changelog.md
-          echo "## Changes" >> changelog.md
-          echo "" >> changelog.md
-          echo "$CHANGELOG" >> changelog.md
-          
-          cat changelog.md
-
-      - name: Download all artifacts
+      - name: Download workflow-built artifacts
         uses: actions/download-artifact@v8
         with:
-          path: ./artifacts
-
-      - name: Create release
-        id: create_release
+          path: ${{ runner.temp }}/modcli-artifacts
+      - name: Check and package artifacts before creating tag
         run: |
-          # compress the artifacts
-          tar -czf modcli-linux-amd64.tar.gz -C ./artifacts/modcli-linux-amd64 .
-          zip -r modcli-windows-amd64.exe.zip ./artifacts/modcli-windows-amd64.exe
-          tar -czf modcli-darwin-arm64.tar.gz -C ./artifacts/modcli-darwin-arm64 .
-          
-          gh release create ${{ needs.prepare.outputs.tag }} \
-            --title "Modular CLI ${{ needs.prepare.outputs.version }}" \
-            --notes-file changelog.md \
-            --repo ${{ github.repository }} \
-            --latest=false './modcli-linux-amd64.tar.gz#modcli-linux-amd64' \
-            './modcli-windows-amd64.exe.zip#modcli-windows-amd64.exe' \
-            './modcli-darwin-arm64.tar.gz#modcli-darwin-arm64'
-          
-          git tag modcli/${{ needs.prepare.outputs.version }} $GITHUB_SHA --
-          git push origin modcli/${{ needs.prepare.outputs.version }}
+          set -euo pipefail
+          artifacts="$RUNNER_TEMP/modcli-artifacts"
+          dist="$RUNNER_TEMP/modcli-dist"
+          mkdir "$dist"
+          bash scripts/cli-release-artifact.sh verify-set "$artifacts" "$GITHUB_SHA"
+          chmod +x "$artifacts/modcli-linux-amd64/modcli" "$artifacts/modcli-darwin-arm64/modcli"
+          tar -czf "$dist/modcli-linux-amd64.tar.gz" -C "$artifacts/modcli-linux-amd64" modcli
+          ( cd "$artifacts/modcli-windows-amd64.exe"; zip "$dist/modcli-windows-amd64.exe.zip" modcli.exe )
+          tar -czf "$dist/modcli-darwin-arm64.tar.gz" -C "$artifacts/modcli-darwin-arm64" modcli
+          ( cd "$dist"; sha256sum modcli-linux-amd64.tar.gz modcli-windows-amd64.exe.zip modcli-darwin-arm64.tar.gz > checksums.txt; sha256sum -c checksums.txt )
+      - name: Create one canonical tag after all qualification
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Announce to Go proxy
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+          PREVIOUS_TAG: ${{ needs.prepare.outputs.previous_tag }}
+          TAG_CENSUS: ${{ needs.prepare.outputs.tag_census }}
         run: |
-          VERSION="${{ needs.prepare.outputs.version }}"
-          MODULE_NAME="github.com/GoCodeAlone/modular/cmd/modcli"
-          
-          GOPROXY=proxy.golang.org go list -m ${MODULE_NAME}@${VERSION}
-          
-          echo "Announced version ModCLI ${VERSION} to Go proxy"
-          
-      - name: Display Release URL
-        run: echo "Released at ${{ steps.create_release.outputs.html_url }}"
+          set -euo pipefail
+          test "$RELEASE_TAG" = "cmd/modcli/$RELEASE_VERSION"
+          gh api "repos/$GITHUB_REPOSITORY/git/commits/$GITHUB_SHA" | jq -e --arg sha "$GITHUB_SHA" '.sha==$sha and .verification.verified==true' > /dev/null
+          go mod edit -json cmd/modcli/go.mod | jq -e '.Module.Path=="github.com/GoCodeAlone/modular/cmd/modcli"' > /dev/null
+          git fetch --tags --no-recurse-submodules origin
+          plan="$RUNNER_TEMP/modcli-final-plan"
+          : > "$plan"
+          GITHUB_OUTPUT="$plan" bash scripts/prepare-cli-release.sh "$RELEASE_VERSION"
+          cmp -s "$plan" <(printf 'version=%s\ntag=%s\nprevious_tag=%s\ntag_census=%s\n' "$RELEASE_VERSION" "$RELEASE_TAG" "$PREVIOUS_TAG" "$TAG_CENSUS")
+          bash scripts/create-release-tag.sh "$RELEASE_TAG"
+      - name: Publish exact tagged assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+          RELEASE_VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          set -euo pipefail
+          bash scripts/create-release-tag.sh "$RELEASE_TAG" verify
+          dist="$RUNNER_TEMP/modcli-dist"
+          gh release create "$RELEASE_TAG" --verify-tag --latest=false --title "Modular CLI $RELEASE_VERSION" --notes-file "$RUNNER_TEMP/modcli-changelog.md" \
+            "$dist/modcli-linux-amd64.tar.gz" "$dist/modcli-windows-amd64.exe.zip" "$dist/modcli-darwin-arm64.tar.gz" "$dist/checksums.txt"
+      - name: Verify canonical published asset custody
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          set -euo pipefail
+          dist="$RUNNER_TEMP/modcli-dist"
+          expected=$(for name in modcli-linux-amd64.tar.gz modcli-windows-amd64.exe.zip modcli-darwin-arm64.tar.gz checksums.txt; do
+            digest=$(sha256sum "$dist/$name" | cut -d' ' -f1)
+            jq -nc --arg name "$name" --arg digest "sha256:$digest" --argjson size "$(wc -c < "$dist/$name")" '{name:$name,digest:$digest,size:$size}'
+          done | jq -s 'sort_by(.name)')
+          gh api "repos/$GITHUB_REPOSITORY/releases/tags/$RELEASE_TAG" | jq -e --arg tag "$RELEASE_TAG" --argjson expected "$expected" '.tag_name==$tag and .draft==false and .prerelease==false and ([.assets[]|{name,digest,size}]|sort_by(.name))==$expected' > /dev/null
+      - name: Verify published Go module visibility (read-only)
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.tag }}
+        run: bash scripts/verify-go-proxy-release.sh "$RELEASE_TAG" "$GITHUB_SHA"

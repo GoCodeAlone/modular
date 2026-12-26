@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Existing canonical core or nested module release tag'
+        description: 'Existing canonical core, nested module or CLI release tag'
         required: true
         type: string
       source_sha:

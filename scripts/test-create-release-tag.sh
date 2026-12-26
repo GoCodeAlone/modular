@@ -51,6 +51,11 @@ run_case() {
 }
 run_case success v1.13.7 success 2
 run_case success modules/eventbus/v2.12.2 success 2
+run_case success cmd/modcli/v1.1.0 success 2
+run_case success cmd/modcli/v1.1.0 success 1 verify
+run_case success cmd/modcli/v2.0.0 fail 0
+run_case success cli-v1.1.0 fail 0
+run_case success modcli/v1.1.0 fail 0
 for case in head_mismatch dirty staged fetch_error unprotected; do run_case "$case" v1.13.7 fail 0; done
 for case in existing api_error wrong_create; do run_case "$case" v1.13.7 fail 1; done
 for case in wrong_readback read_error; do run_case "$case" v1.13.7 fail 2; done
