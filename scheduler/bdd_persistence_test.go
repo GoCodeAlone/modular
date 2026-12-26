@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"strings"
 	"time"
 
 	"github.com/GoCodeAlone/modular"
@@ -42,7 +41,10 @@ func (ctx *SchedulerBDDTestContext) iScheduleMultipleJobs() error {
 
 	// Schedule multiple future jobs sufficiently far to remain pending during restart
 	testJob := func(ctx context.Context) error { return nil }
-	future := time.Now().Add(1 * time.Second)
+	future := time.Now().Add(time.Second)
+	if ctx.config.PersistenceBackend != PersistenceBackendNone {
+		future = time.Now().Add(time.Hour)
+	}
 
 	for i := 0; i < 3; i++ {
 		job := Job{
@@ -110,6 +112,26 @@ func (ctx *SchedulerBDDTestContext) theSchedulerIsRestarted() error {
 		if err := ctx.app.Init(); err != nil {
 			return err
 		}
+		// Persistence contains metadata, not a function. Explicitly rebind
+		// the fixture's actual callback before allowing recovered execution.
+		jobs, err := ctx.service.ListJobs()
+		if err != nil {
+			return err
+		}
+		for _, job := range jobs {
+			if job.Status != JobStatusPending {
+				continue
+			}
+			job.JobFunc = func(context.Context) error {
+				ctx.recoveredRuns.Add(1)
+				return nil
+			}
+			now := time.Now()
+			job.NextRun = &now
+			if _, err := ctx.service.ResumeJob(job); err != nil {
+				return err
+			}
+		}
 		ctx.started = false
 		if err := ctx.ensureAppStarted(); err != nil {
 			return err
@@ -160,34 +182,12 @@ func (ctx *SchedulerBDDTestContext) allPendingJobsShouldBeRecovered() error {
 }
 
 func (ctx *SchedulerBDDTestContext) jobExecutionShouldContinueAsScheduled() error {
-	// Poll up to 4s for any recovered job to execute
 	deadline := time.Now().Add(4 * time.Second)
-	var lastSnapshot string
 	for time.Now().Before(deadline) {
-		// Proactively trigger a due-jobs scan to avoid timing flakes
-		if ctx.module != nil && ctx.module.scheduler != nil {
-			ctx.module.scheduler.checkAndDispatchJobs()
+		if ctx.recoveredRuns.Load() == 3 {
+			return nil
 		}
-		jobs, err := ctx.service.ListJobs()
-		if err != nil {
-			return fmt.Errorf("failed to list jobs: %w", err)
-		}
-		// Build a snapshot of current states
-		sb := strings.Builder{}
-		for _, j := range jobs {
-			// Debug: show job status and next run to help diagnose flakes
-			if j.NextRun != nil {
-				sb.WriteString(fmt.Sprintf("job %s status=%s nextRun=%s\n", j.ID, j.Status, j.NextRun.Format(time.RFC3339Nano)))
-			} else {
-				sb.WriteString(fmt.Sprintf("job %s status=%s nextRun=nil\n", j.ID, j.Status))
-			}
-			hist, _ := ctx.service.GetJobHistory(j.ID)
-			if len(hist) > 0 || j.Status == JobStatusCompleted || j.Status == JobStatusFailed {
-				return nil
-			}
-		}
-		lastSnapshot = sb.String()
-		time.Sleep(50 * time.Millisecond)
+		time.Sleep(20 * time.Millisecond)
 	}
-	return fmt.Errorf("expected at least one job to continue execution after restart. States:\n%s", lastSnapshot)
+	return fmt.Errorf("expected all three rebound callbacks to execute, got %d", ctx.recoveredRuns.Load())
 }

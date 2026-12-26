@@ -25,13 +25,17 @@ const (
 
 // Scheduler errors
 var (
-	ErrSchedulerShutdownTimeout  = errors.New("scheduler shutdown timed out")
-	ErrJobInvalidSchedule        = errors.New("job must have either RunAt or Schedule specified")
-	ErrRecurringJobNeedsSchedule = errors.New("recurring jobs must have a Schedule")
-	ErrJobIDRequired             = errors.New("job ID must be provided when resuming a job")
-	ErrJobNoValidNextRunTime     = errors.New("job has no valid next run time")
-	ErrRecurringJobIDRequired    = errors.New("job ID must be provided when resuming a recurring job")
-	ErrJobMustBeRecurring        = errors.New("job must be recurring and have a schedule")
+	ErrSchedulerShutdownTimeout    = errors.New("scheduler shutdown timed out")
+	ErrSchedulerShutdownInProgress = errors.New("scheduler shutdown in progress")
+	ErrJobInvalidSchedule          = errors.New("job must have either RunAt or Schedule specified")
+	ErrRecurringJobNeedsSchedule   = errors.New("recurring jobs must have a Schedule")
+	ErrJobIDRequired               = errors.New("job ID must be provided when resuming a job")
+	ErrJobNoValidNextRunTime       = errors.New("job has no valid next run time")
+	ErrRecurringJobIDRequired      = errors.New("job ID must be provided when resuming a recurring job")
+	ErrJobMustBeRecurring          = errors.New("job must be recurring and have a schedule")
+	ErrJobCallbackUnavailable      = errors.New("job callback unavailable; explicit rebind required")
+	ErrJobCallbackPanicked         = errors.New("job callback panicked")
+	ErrJobTransition               = errors.New("job state transition refused")
 )
 
 // JobFunc defines a function that can be executed as a job
@@ -45,6 +49,7 @@ type EventEmitter interface {
 // JobExecution records details about a single execution of a job
 type JobExecution struct {
 	JobID     string    `json:"jobId"`
+	AttemptID string    `json:"attemptId,omitempty"`
 	StartTime time.Time `json:"startTime"`
 	EndTime   time.Time `json:"endTime,omitempty"`
 	Status    string    `json:"status"`
@@ -54,6 +59,9 @@ type JobExecution struct {
 // Job represents a scheduled job
 type Job struct {
 	ID          string     `json:"id"`
+	Revision    uint64     `json:"revision,omitempty"`
+	AttemptID   string     `json:"attemptId,omitempty"`
+	LastError   string     `json:"lastError,omitempty"`
 	Name        string     `json:"name"`
 	Schedule    string     `json:"schedule,omitempty"`
 	RunAt       time.Time  `json:"runAt,omitempty"`
@@ -82,6 +90,39 @@ const (
 	JobStatusCancelled JobStatus = "cancelled"
 )
 
+// validJobTransition is the scheduler's closed lifecycle graph. Administrative
+// recovery is explicit failed→pending; cancelled and completed are terminal.
+func validJobTransition(from, to JobStatus) bool {
+	switch from {
+	case JobStatusPending:
+		return to == JobStatusPending || to == JobStatusRunning || to == JobStatusCancelled
+	case JobStatusRunning:
+		return to == JobStatusCompleted || to == JobStatusFailed || to == JobStatusCancelled || to == JobStatusPending
+	case JobStatusFailed:
+		return to == JobStatusPending
+	case JobStatusCompleted, JobStatusCancelled:
+		return false
+	default:
+		return false
+	}
+}
+
+// recoverStoredJob preserves terminal states and refuses automatic replay of
+// an interrupted or unrecognized persisted occurrence.
+func recoverStoredJob(job Job) Job {
+	switch job.Status {
+	case JobStatusPending, JobStatusCompleted, JobStatusFailed, JobStatusCancelled:
+		return job
+	case JobStatusRunning:
+		job.LastError = "interrupted attempt; outcome unknown; explicit rebind required"
+	default:
+		job.LastError = "unknown persisted job status; explicit rebind required"
+	}
+	job.Status = JobStatusFailed
+	job.UpdatedAt = time.Now()
+	return job
+}
+
 // Scheduler handles scheduling and executing jobs
 type Scheduler struct {
 	jobStore       JobStore
@@ -99,6 +140,10 @@ type Scheduler struct {
 	wg             sync.WaitGroup
 	isStarted      atomic.Bool
 	schedulerMutex sync.Mutex
+	stopDone       chan struct{}
+	stateMu        sync.Mutex // serializes this scheduler's queue, claims and cancellation
+	queued         map[string]bool
+	active         map[string]context.CancelFunc
 }
 
 // debugEnabled returns true when SCHEDULER_DEBUG env var is set to a non-empty value
@@ -169,6 +214,8 @@ func NewScheduler(jobStore JobStore, opts ...SchedulerOption) *Scheduler {
 		queueSize:     100,
 		checkInterval: time.Second,
 		cronEntries:   make(map[string]cron.EntryID),
+		queued:        make(map[string]bool),
+		active:        make(map[string]context.CancelFunc),
 	}
 
 	// Apply options
@@ -188,15 +235,28 @@ func (s *Scheduler) Start(ctx context.Context) error {
 	defer s.schedulerMutex.Unlock()
 
 	if s.isStarted.Load() {
-		return nil
+		if s.ctx.Err() == nil {
+			return nil
+		}
+		// A timeout does not transfer ownership to a new generation.
+		select {
+		case <-s.stopDone:
+			s.isStarted.Store(false)
+		default:
+			return ErrSchedulerShutdownTimeout
+		}
 	}
+	s.stopDone = nil
 
 	if s.logger != nil {
 		s.logger.Info("Starting scheduler", "workers", s.workerCount, "queueSize", s.queueSize)
 	}
 
+	s.stateMu.Lock()
 	s.ctx, s.cancel = context.WithCancel(ctx) //nolint:gosec // G118: cancel is stored in s.cancel and called in Stop()
 	s.jobQueue = make(chan Job, s.queueSize)
+	s.queued = make(map[string]bool)
+	s.stateMu.Unlock()
 
 	// Start worker goroutines
 	for i := 0; i < s.workerCount; i++ {
@@ -247,43 +307,25 @@ func (s *Scheduler) Stop(ctx context.Context) error {
 		s.logger.Info("Stopping scheduler")
 	}
 
-	// Cancel the context to signal workers to stop
-	if s.cancel != nil {
-		s.cancel()
-	}
-
-	// Stop the cron scheduler
-	cronCtx := s.cronScheduler.Stop()
-
-	// Wait for all workers to finish with a timeout
-	done := make(chan struct{})
-	go func() {
-		defer func() {
-			if r := recover(); r != nil {
-				if s.logger != nil {
-					s.logger.Error("panic recovered in scheduler shutdown waiter", "error", r)
-				}
-			}
+	if s.stopDone == nil {
+		if s.cancel != nil {
+			s.cancel()
+		}
+		cronCtx := s.cronScheduler.Stop()
+		done := make(chan struct{})
+		s.stopDone = done
+		go func() {
+			<-cronCtx.Done()
+			s.wg.Wait()
+			close(done)
 		}()
-		s.wg.Wait()
-		close(done)
-	}()
-
-	var shutdownErr error
+	}
+	// Both cron callbacks and workers must finish before a new generation
+	// can replace the context or queue. A timed-out stop remains stopping.
 	select {
-	case <-done:
-		if s.logger != nil {
-			s.logger.Info("Scheduler stopped gracefully")
-		}
+	case <-s.stopDone:
 	case <-ctx.Done():
-		if s.logger != nil {
-			s.logger.Warn("Scheduler shutdown timed out")
-		}
-		shutdownErr = ErrSchedulerShutdownTimeout
-	case <-cronCtx.Done():
-		if s.logger != nil {
-			s.logger.Info("Cron scheduler stopped")
-		}
+		return ErrSchedulerShutdownTimeout
 	}
 
 	s.isStarted.Store(false)
@@ -293,7 +335,7 @@ func (s *Scheduler) Stop(ctx context.Context) error {
 		"worker_count": s.workerCount,
 	})
 
-	return shutdownErr
+	return nil
 }
 
 // worker processes jobs from the queue
@@ -337,116 +379,259 @@ func (s *Scheduler) worker(id int) {
 	}
 }
 
-// executeJob runs a job and records its execution
-func (s *Scheduler) executeJob(job Job) {
+// replaceJob uses store CAS where available. The legacy fallback is serialized
+// by stateMu and supports only one scheduler owning the store.
+func (s *Scheduler) replaceJob(current, next Job) (Job, error) {
+	if !validJobTransition(current.Status, next.Status) {
+		return Job{}, ErrJobTransition
+	}
+	if atomicStore, ok := s.jobStore.(AtomicJobStore); ok {
+		updated, err := atomicStore.CompareAndSwapJob(current.Revision, next)
+		if err != nil {
+			return Job{}, fmt.Errorf("compare and swap job: %w", err)
+		}
+		return updated, nil
+	}
+	next.Revision = current.Revision + 1
+	if err := s.jobStore.UpdateJob(next); err != nil {
+		return Job{}, fmt.Errorf("update legacy job: %w", err)
+	}
+	// Legacy serializers may not persist the new Revision field. Observe the
+	// actual stored record rather than assuming this optional field survived.
+	stored, err := s.jobStore.GetJob(next.ID)
+	if err != nil {
+		return Job{}, fmt.Errorf("read back legacy job: %w", err)
+	}
+	if stored.Status != next.Status {
+		return Job{}, ErrJobRevisionConflict
+	}
+	return stored, nil
+}
+
+func (s *Scheduler) beginJob(snapshot Job) (Job, context.Context, bool) {
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	delete(s.queued, snapshot.ID)
+	if s.ctx == nil || s.ctx.Err() != nil {
+		return Job{}, nil, false
+	}
+	current, err := s.jobStore.GetJob(snapshot.ID)
+	if err != nil || current.Status != JobStatusPending || current.Revision != snapshot.Revision ||
+		!current.UpdatedAt.Equal(snapshot.UpdatedAt) || current.NextRun == nil || current.NextRun.After(time.Now()) {
+		return Job{}, nil, false
+	}
+	if _, running := s.active[current.ID]; running {
+		return Job{}, nil, false
+	}
+	next := current
+	next.Status = JobStatusRunning
+	next.AttemptID = uuid.NewString()
+	next.UpdatedAt = time.Now()
+	next.LastError = ""
+	job, err := s.replaceJob(current, next)
+	if err != nil {
+		if s.logger != nil && !errors.Is(err, ErrJobRevisionConflict) {
+			s.logger.Warn("Failed to claim job", "jobID", current.ID, "error", err)
+		}
+		return Job{}, nil, false
+	}
+	ctx, cancel := context.WithCancel(s.ctx)
+	s.active[job.ID] = cancel
+	return job, ctx, true
+}
+
+func executeJobCallback(ctx context.Context, fn JobFunc) (err error) {
 	defer func() {
-		if r := recover(); r != nil {
-			s.logger.Error("job panic", "error", r)
+		if recover() != nil {
+			err = ErrJobCallbackPanicked
 		}
 	}()
-
-	if s.logger != nil {
-		s.logger.Debug("Executing job", "id", job.ID, "name", job.Name)
+	if fn == nil {
+		return ErrJobCallbackUnavailable
 	}
-
-	// Emit job started event
-	s.emitEvent(context.Background(), EventTypeJobStarted, map[string]interface{}{
-		"job_id":     job.ID,
-		"job_name":   job.Name,
-		"start_time": time.Now().Format(time.RFC3339),
-	})
-
-	// Update job status to running
-	job.Status = JobStatusRunning
-	job.UpdatedAt = time.Now()
-	if err := s.jobStore.UpdateJob(job); err != nil && s.logger != nil {
-		s.logger.Warn("Failed to update job status to running", "jobID", job.ID, "error", err)
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("job context ended before callback: %w", err)
 	}
-
-	// Create execution record
-	execution := JobExecution{
-		JobID:     job.ID,
-		StartTime: time.Now(),
-		Status:    string(JobStatusRunning),
+	if err := fn(ctx); err != nil {
+		return err
 	}
-	if err := s.jobStore.AddJobExecution(execution); err != nil && s.logger != nil {
-		s.logger.Warn("Failed to add job execution record", "jobID", job.ID, "error", err)
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("job context ended during callback: %w", err)
 	}
+	return nil
+}
 
-	// Execute the job
-	jobCtx, cancel := context.WithCancel(s.ctx)
-	defer cancel()
-
-	var err error
-	if job.JobFunc != nil {
-		err = job.JobFunc(jobCtx)
+// observedFinalization accepts a lost acknowledgement only when the stored
+// job and its exact attempt history independently corroborate the transition.
+// Never modify record contents while deciding whether an ambiguous write won.
+func (s *Scheduler) observedFinalization(before, next Job, execution JobExecution) bool {
+	latest, err := s.jobStore.GetJob(before.ID)
+	if err != nil || latest.Revision <= before.Revision || latest.AttemptID != execution.AttemptID ||
+		latest.Status != next.Status || latest.LastRun == nil || !latest.LastRun.Equal(execution.EndTime) {
+		return false
 	}
+	history, err := s.jobStore.GetJobExecutions(before.ID)
+	if err != nil {
+		return false
+	}
+	for _, actual := range history {
+		if actual.AttemptID == execution.AttemptID && actual.StartTime.Equal(execution.StartTime) &&
+			actual.EndTime.Equal(execution.EndTime) && actual.Status == execution.Status && actual.Error == execution.Error {
+			return true
+		}
+	}
+	return false
+}
 
-	// Update execution record
+// finishCancelledAtomic records a cancellation only against an exact current
+// revision and matching open execution. Already finalized history is immutable.
+func (s *Scheduler) finishCancelledAtomic(store AtomicJobStore, execution JobExecution) error {
+	current, err := store.GetJob(execution.JobID)
+	if err != nil {
+		return fmt.Errorf("read cancellation authority: %w", err)
+	}
+	if current.Status != JobStatusCancelled || current.AttemptID != execution.AttemptID {
+		return nil
+	}
+	history, err := store.GetJobExecutions(execution.JobID)
+	if err != nil {
+		return fmt.Errorf("read cancellation execution history: %w", err)
+	}
+	for _, existing := range history {
+		if existing.AttemptID == execution.AttemptID && existing.StartTime.Equal(execution.StartTime) && existing.Status == string(JobStatusRunning) {
+			execution.Status = string(JobStatusCancelled)
+			if _, err := store.FinalizeJobExecution(current.Revision, current, execution); err != nil {
+				return fmt.Errorf("finalize cancelled execution: %w", err)
+			}
+			return nil
+		}
+	}
+	return nil
+}
+
+// executeJob runs only a freshly claimed occurrence, never a stale queue copy.
+func (s *Scheduler) executeJob(snapshot Job) {
+	job, ctx, claimed := s.beginJob(snapshot)
+	if !claimed {
+		return
+	}
+	execution := JobExecution{JobID: job.ID, AttemptID: job.AttemptID, StartTime: time.Now(), Status: string(JobStatusRunning)}
+	recordErr := s.jobStore.AddJobExecution(execution)
+	if recordErr == nil {
+		s.emitEvent(context.Background(), EventTypeJobStarted, map[string]interface{}{
+			"job_id": job.ID, "job_name": job.Name, "start_time": execution.StartTime.Format(time.RFC3339),
+		})
+	}
+	err := recordErr
+	if err == nil {
+		err = executeJobCallback(ctx, job.JobFunc)
+	}
 	execution.EndTime = time.Now()
+	execution.Status = string(JobStatusCompleted)
 	if err != nil {
 		execution.Status = string(JobStatusFailed)
 		execution.Error = err.Error()
-		if s.logger != nil {
-			s.logger.Error("Job execution failed", "id", job.ID, "name", job.Name, "error", err)
-		}
-
-		// Emit job failed event
-		s.emitEvent(context.Background(), EventTypeJobFailed, map[string]interface{}{
-			"job_id":   job.ID,
-			"job_name": job.Name,
-			"error":    err.Error(),
-			"end_time": time.Now().Format(time.RFC3339),
-		})
-	} else {
-		execution.Status = string(JobStatusCompleted)
-		if s.logger != nil {
-			s.logger.Debug("Job execution completed", "id", job.ID, "name", job.Name)
-		}
-
-		// Emit job completed event
-		s.emitEvent(context.Background(), EventTypeJobCompleted, map[string]interface{}{
-			"job_id":   job.ID,
-			"job_name": job.Name,
-			"end_time": time.Now().Format(time.RFC3339),
-			"duration": execution.EndTime.Sub(execution.StartTime).String(),
-		})
-	}
-	if updateErr := s.jobStore.UpdateJobExecution(execution); updateErr != nil && s.logger != nil {
-		s.logger.Warn("Failed to update job execution", "jobID", job.ID, "error", updateErr)
 	}
 
-	// Update job status and run times
-	now := time.Now()
-	job.LastRun = &now
-	if err != nil {
-		job.Status = JobStatusFailed
-	} else {
-		job.Status = JobStatusCompleted
+	s.stateMu.Lock()
+	interrupted := ctx.Err() != nil
+	if interrupted && err == nil {
+		err = ctx.Err()
+		execution.Status = string(JobStatusFailed)
+		execution.Error = err.Error()
+	}
+	if cancel := s.active[job.ID]; cancel != nil {
+		cancel()
+		delete(s.active, job.ID)
+	}
+	current, readErr := s.jobStore.GetJob(job.ID)
+	committed := false
+	ownsAttempt := readErr == nil && current.Status == JobStatusRunning && current.Revision == job.Revision && current.AttemptID == job.AttemptID && current.UpdatedAt.Equal(job.UpdatedAt)
+	if readErr == nil && current.Status == JobStatusCancelled && current.AttemptID == job.AttemptID {
+		execution.Status = string(JobStatusCancelled)
+	} else if !ownsAttempt {
+		execution.Status = string(JobStatusFailed)
+		execution.Error = "attempt authority changed; outcome unknown"
+	}
+	var historyErr error
+	atomicStore, atomicOK := s.jobStore.(AtomicJobStore)
+	if ownsAttempt {
+		next := current
+		next.LastRun = &execution.EndTime
+		next.UpdatedAt = execution.EndTime
+		next.Status = JobStatus(execution.Status)
+		next.LastError = execution.Error
+		if job.IsRecurring && job.JobFunc != nil && !interrupted && recordErr == nil {
+			if schedule, parseErr := cron.ParseStandard(job.Schedule); parseErr == nil {
+				nextRun := schedule.Next(execution.EndTime)
+				next.NextRun = &nextRun
+				next.Status = JobStatusPending
+			}
+		}
+		var writeErr error
+		if recordErr == nil && atomicOK {
+			_, writeErr = atomicStore.FinalizeJobExecution(current.Revision, next, execution)
+			if writeErr != nil && s.observedFinalization(current, next, execution) {
+				// Exact authoritative readback proves the transaction committed.
+				writeErr = nil
+			} else if errors.Is(writeErr, ErrExecutionNotFound) || errors.Is(writeErr, ErrNoExecutionsFound) {
+				// These typed refusals establish that no history was available.
+				// Fail only by CAS against the original running revision.
+				err = fmt.Errorf("recording job outcome: %w", writeErr)
+				next.Status = JobStatusFailed
+				next.LastError = err.Error()
+				_, writeErr = s.replaceJob(current, next)
+			}
+		} else {
+			// Legacy stores have only single-scheduler serialization, not
+			// atomic cross-record finalization or cross-process authority.
+			if recordErr == nil {
+				historyErr = s.jobStore.UpdateJobExecution(execution)
+			}
+			if historyErr != nil {
+				err = fmt.Errorf("recording job outcome: %w", historyErr)
+				next.Status = JobStatusFailed
+				next.LastError = err.Error()
+			}
+			_, writeErr = s.replaceJob(current, next)
+		}
+		committed = writeErr == nil
+		if writeErr != nil {
+			if s.logger != nil {
+				s.logger.Warn("Failed to finalize claimed job", "jobID", job.ID, "error", writeErr)
+			}
+			// An ambiguous write or changed authority never authorizes an
+			// unconditional execution-history overwrite.
+			if recordErr == nil && atomicOK {
+				historyErr = s.finishCancelledAtomic(atomicStore, execution)
+			}
+		}
+	} else if recordErr == nil {
+		if atomicOK {
+			historyErr = s.finishCancelledAtomic(atomicStore, execution)
+		} else {
+			historyErr = s.jobStore.UpdateJobExecution(execution)
+		}
 	}
 
-	// For non-recurring jobs, we're done
-	if !job.IsRecurring {
-		if err := s.jobStore.UpdateJob(job); err != nil && s.logger != nil {
-			s.logger.Warn("Failed to update completed job", "jobID", job.ID, "error", err)
-		}
+	if historyErr != nil && s.logger != nil {
+		s.logger.Warn("Failed to update job execution", "jobID", job.ID, "error", historyErr)
+	}
+
+	s.stateMu.Unlock()
+
+	if !committed {
 		return
 	}
-
-	// For recurring jobs, calculate next run time
-	schedule, err := cron.ParseStandard(job.Schedule)
-	if err == nil {
-		nextRun := schedule.Next(now)
-		job.NextRun = &nextRun
-		job.Status = JobStatusPending
+	if err != nil {
+		s.emitEvent(context.Background(), EventTypeJobFailed, map[string]interface{}{
+			"job_id": job.ID, "job_name": job.Name, "error": err.Error(), "end_time": execution.EndTime.Format(time.RFC3339),
+		})
 	} else {
-		if s.logger != nil {
-			s.logger.Error("Failed to parse cron schedule", "schedule", job.Schedule, "error", err)
-		}
-	}
-
-	if err := s.jobStore.UpdateJob(job); err != nil && s.logger != nil {
-		s.logger.Warn("Failed to update recurring job", "jobID", job.ID, "error", err)
+		s.emitEvent(context.Background(), EventTypeJobCompleted, map[string]interface{}{
+			"job_id": job.ID, "job_name": job.Name, "end_time": execution.EndTime.Format(time.RFC3339),
+			"duration": execution.EndTime.Sub(execution.StartTime).String(),
+		})
 	}
 }
 
@@ -486,40 +671,32 @@ func (s *Scheduler) emitEvent(ctx context.Context, eventType string, data map[st
 	}
 }
 
-// checkAndDispatchJobs checks for due jobs and dispatches them
+// checkAndDispatchJobs queues only work that fits. Durable state remains
+// pending until a worker claims the occurrence, so a saturated or discarded
+// in-memory queue cannot strand an unstarted job as running.
 func (s *Scheduler) checkAndDispatchJobs() {
-	now := time.Now()
-	dbg("Dispatcher: checking due jobs at %s", now.Format(time.RFC3339Nano))
-	dueJobs, err := s.jobStore.GetDueJobs(now)
-	if err != nil {
-		if s.logger != nil {
-			s.logger.Error("Failed to get due jobs", "error", err)
-		}
-		dbg("Dispatcher: error retrieving due jobs: %v", err)
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	if s.ctx == nil || s.ctx.Err() != nil {
 		return
 	}
-
-	if len(dueJobs) == 0 {
-		dbg("Dispatcher: no due jobs found")
-	} else {
-		for _, j := range dueJobs {
-			dbg("Dispatcher: due job id=%s name=%s nextRun=%v", j.ID, j.Name, j.NextRun)
+	pending, err := s.jobStore.GetPendingJobs()
+	if err != nil {
+		if s.logger != nil {
+			s.logger.Error("Failed to get pending jobs", "error", err)
 		}
+		return
 	}
-
-	for _, job := range dueJobs {
+	now := time.Now()
+	for _, job := range pending {
+		if job.NextRun == nil || job.NextRun.After(now) || s.queued[job.ID] {
+			continue
+		}
 		select {
 		case s.jobQueue <- job:
-			if s.logger != nil {
-				s.logger.Debug("Dispatched job", "id", job.ID, "name", job.Name)
-			}
-			dbg("Dispatcher: queued job id=%s", job.ID)
+			s.queued[job.ID] = true
 		default:
-			if s.logger != nil {
-				s.logger.Warn("Job queue is full, job execution delayed", "id", job.ID, "name", job.Name)
-			}
-			dbg("Dispatcher: queue full for job id=%s", job.ID)
-			// If queue is full, we'll try again next tick
+			return
 		}
 	}
 }
@@ -536,6 +713,8 @@ func (s *Scheduler) ScheduleJob(job Job) (string, error) {
 	job.CreatedAt = now
 	job.UpdatedAt = now
 	job.Status = JobStatusPending
+	job.AttemptID = ""
+	job.LastError = ""
 
 	// Validate job has either run time or schedule
 	if job.RunAt.IsZero() && job.Schedule == "" {
@@ -585,29 +764,7 @@ func (s *Scheduler) registerWithCron(job Job) {
 	}
 
 	// Add to cron scheduler
-	entryID, err := s.cronScheduler.AddFunc(job.Schedule, func() {
-		retrievedJob, err := s.jobStore.GetJob(job.ID)
-		if err != nil {
-			if s.logger != nil {
-				s.logger.Error("Failed to retrieve job for cron execution", "id", job.ID, "error", err)
-			}
-			return
-		}
-
-		// Only queue if job still exists and isn't already running
-		if retrievedJob.Status != JobStatusRunning {
-			select {
-			case s.jobQueue <- retrievedJob:
-				if s.logger != nil {
-					s.logger.Debug("Queued job from cron", "id", job.ID, "name", job.Name)
-				}
-			default:
-				if s.logger != nil {
-					s.logger.Warn("Job queue is full, cron job execution delayed", "id", job.ID, "name", job.Name)
-				}
-			}
-		}
-	})
+	entryID, err := s.cronScheduler.AddFunc(job.Schedule, s.checkAndDispatchJobs)
 
 	if err == nil {
 		s.cronEntries[job.ID] = entryID
@@ -629,15 +786,30 @@ func (s *Scheduler) ScheduleRecurring(name string, cronExpr string, jobFunc JobF
 
 // CancelJob cancels a scheduled job
 func (s *Scheduler) CancelJob(jobID string) error {
+	s.stateMu.Lock()
 	job, err := s.jobStore.GetJob(jobID)
 	if err != nil {
+		s.stateMu.Unlock()
 		return fmt.Errorf("failed to get job for cancellation: %w", err)
 	}
-
-	// Update job status
-	job.Status = JobStatusCancelled
-	job.UpdatedAt = time.Now()
-	err = s.jobStore.UpdateJob(job)
+	if job.Status == JobStatusCancelled {
+		s.stateMu.Unlock()
+		return nil
+	}
+	if job.Status != JobStatusPending && job.Status != JobStatusRunning {
+		s.stateMu.Unlock()
+		return ErrJobTransition
+	}
+	next := job
+	next.Status = JobStatusCancelled
+	next.UpdatedAt = time.Now()
+	_, err = s.replaceJob(job, next)
+	if err == nil {
+		if cancel := s.active[jobID]; cancel != nil {
+			cancel()
+		}
+	}
+	s.stateMu.Unlock()
 	if err != nil {
 		return fmt.Errorf("failed to update job status to cancelled: %w", err)
 	}
@@ -694,9 +866,26 @@ func (s *Scheduler) ResumeJob(job Job) (string, error) {
 	if job.ID == "" {
 		return "", ErrJobIDRequired
 	}
+	if job.JobFunc == nil {
+		return "", ErrJobCallbackUnavailable
+	}
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	current, err := s.jobStore.GetJob(job.ID)
+	if err != nil {
+		return "", fmt.Errorf("read job for resume: %w", err)
+	}
+	if current.Status != JobStatusPending && current.Status != JobStatusFailed {
+		return "", ErrJobTransition
+	}
+	if job.Revision != 0 && current.Revision != job.Revision {
+		return "", ErrJobRevisionConflict
+	}
 
 	// Set status to pending
 	job.Status = JobStatusPending
+	job.AttemptID = ""
+	job.LastError = ""
 	job.UpdatedAt = time.Now()
 
 	// Validate the job has a next run time
@@ -711,7 +900,7 @@ func (s *Scheduler) ResumeJob(job Job) (string, error) {
 	}
 
 	// Store the job
-	err := s.jobStore.UpdateJob(job)
+	_, err = s.replaceJob(current, job)
 	if err != nil {
 		return "", fmt.Errorf("failed to update job for resume: %w", err)
 	}
@@ -728,9 +917,26 @@ func (s *Scheduler) ResumeRecurringJob(job Job) (string, error) {
 	if !job.IsRecurring || job.Schedule == "" {
 		return "", ErrJobMustBeRecurring
 	}
+	if job.JobFunc == nil {
+		return "", ErrJobCallbackUnavailable
+	}
+	s.stateMu.Lock()
+	defer s.stateMu.Unlock()
+	current, err := s.jobStore.GetJob(job.ID)
+	if err != nil {
+		return "", fmt.Errorf("read job for resume: %w", err)
+	}
+	if current.Status != JobStatusPending && current.Status != JobStatusFailed {
+		return "", ErrJobTransition
+	}
+	if job.Revision != 0 && current.Revision != job.Revision {
+		return "", ErrJobRevisionConflict
+	}
 
 	// Set status to pending
 	job.Status = JobStatusPending
+	job.AttemptID = ""
+	job.LastError = ""
 	job.UpdatedAt = time.Now()
 
 	// Calculate next run time
@@ -743,7 +949,7 @@ func (s *Scheduler) ResumeRecurringJob(job Job) (string, error) {
 	job.NextRun = &next
 
 	// Store the job
-	err = s.jobStore.UpdateJob(job)
+	_, err = s.replaceJob(current, job)
 	if err != nil {
 		return "", fmt.Errorf("failed to update job for reschedule: %w", err)
 	}

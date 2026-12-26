@@ -92,14 +92,17 @@ const ServiceName = "scheduler.provider"
 //
 // Job execution is thread-safe and supports concurrent job processing.
 type SchedulerModule struct {
-	name          string
-	config        *SchedulerConfig
-	logger        modular.Logger
-	scheduler     *Scheduler
-	jobStore      JobStore
-	running       bool
-	schedulerLock sync.Mutex
-	subject       modular.Subject // Added for event observation
+	name           string
+	config         *SchedulerConfig
+	logger         modular.Logger
+	scheduler      *Scheduler
+	jobStore       JobStore
+	running        bool
+	stopping       bool
+	shutdownBusy   bool
+	drainRequested bool
+	schedulerLock  sync.Mutex
+	subject        modular.Subject // Added for event observation
 }
 
 // NewModule creates a new instance of the scheduler module.
@@ -217,6 +220,9 @@ func (m *SchedulerModule) Start(ctx context.Context) error {
 	m.schedulerLock.Lock()
 	defer m.schedulerLock.Unlock()
 
+	if m.stopping || m.shutdownBusy {
+		return ErrSchedulerShutdownInProgress
+	}
 	if m.running {
 		return nil
 	}
@@ -252,12 +258,22 @@ func (m *SchedulerModule) Stop(ctx context.Context) error {
 	m.logger.Info("Stopping scheduler module")
 
 	m.schedulerLock.Lock()
-	if !m.running {
+	if m.shutdownBusy {
+		m.schedulerLock.Unlock()
+		return ErrSchedulerShutdownInProgress
+	}
+	if !m.running && !m.stopping {
 		m.schedulerLock.Unlock()
 		return nil
 	}
-	m.running = false
+	m.stopping = true
+	m.shutdownBusy = true
 	m.schedulerLock.Unlock()
+	defer func() {
+		m.schedulerLock.Lock()
+		m.shutdownBusy = false
+		m.schedulerLock.Unlock()
+	}()
 
 	// Create a context with timeout for graceful shutdown
 	shutdownCtx, cancel := context.WithTimeout(ctx, m.config.ShutdownTimeout)
@@ -295,6 +311,11 @@ func (m *SchedulerModule) Stop(ctx context.Context) error {
 	})
 
 	m.logger.Info("Scheduler stopped")
+	m.schedulerLock.Lock()
+	m.running = false
+	m.stopping = false
+	m.drainRequested = false
+	m.schedulerLock.Unlock()
 	return nil
 }
 
@@ -349,6 +370,14 @@ func (m *SchedulerModule) ScheduleRecurring(name string, cronExpr string, jobFun
 	return m.scheduler.ScheduleRecurring(name, cronExpr, jobFunc)
 }
 
+// ResumeJob explicitly binds a callback to a recovered or failed job.
+func (m *SchedulerModule) ResumeJob(job Job) (string, error) {
+	if job.IsRecurring {
+		return m.scheduler.ResumeRecurringJob(job)
+	}
+	return m.scheduler.ResumeJob(job)
+}
+
 // CancelJob cancels a scheduled job
 func (m *SchedulerModule) CancelJob(jobID string) error {
 	return m.scheduler.CancelJob(jobID)
@@ -401,7 +430,14 @@ func (m *SchedulerModule) loadPersistedJobs() error {
 				dbg("LoadPersisted: job=%s name=%s status=%s runAt=%s nextRun=%s", job.ID, job.Name, job.Status, runAtStr, preNR)
 			}
 			// Skip already completed or cancelled jobs
-			if job.Status == JobStatusCompleted || job.Status == JobStatusCancelled {
+			if job.Status == JobStatusCompleted || job.Status == JobStatusCancelled || job.Status == JobStatusFailed {
+				continue
+			}
+
+			if normalized := recoverStoredJob(job); normalized.Status != job.Status {
+				if err := m.scheduler.jobStore.UpdateJob(normalized); err != nil {
+					return fmt.Errorf("mark unresolved job: %w", err)
+				}
 				continue
 			}
 
@@ -570,13 +606,18 @@ func (m *SchedulerModule) emitEvent(ctx context.Context, eventType string, data 
 func (m *SchedulerModule) CollectMetrics(ctx context.Context) modular.ModuleMetrics {
 	m.schedulerLock.Lock()
 	running := m.running
+	stopping := m.stopping
 	m.schedulerLock.Unlock()
 
 	values := map[string]float64{
-		"running": 0.0,
+		"running":  0.0,
+		"stopping": 0.0,
 	}
 	if running {
 		values["running"] = 1.0
+	}
+	if stopping {
+		values["stopping"] = 1.0
 	}
 
 	if m.config != nil {
@@ -608,29 +649,46 @@ func (m *SchedulerModule) CollectMetrics(ctx context.Context) modular.ModuleMetr
 // dispatching new jobs. Actual worker shutdown happens in Stop().
 func (m *SchedulerModule) PreStop(ctx context.Context) error {
 	m.schedulerLock.Lock()
+	if m.shutdownBusy {
+		m.schedulerLock.Unlock()
+		return ErrSchedulerShutdownInProgress
+	}
+	if !m.running || m.drainRequested {
+		m.schedulerLock.Unlock()
+		return nil
+	}
+	m.stopping = true
+	m.shutdownBusy = true
 	scheduler := m.scheduler
 	config := m.config
 	m.schedulerLock.Unlock()
+	defer func() {
+		m.schedulerLock.Lock()
+		m.shutdownBusy = false
+		m.schedulerLock.Unlock()
+	}()
 
 	if m.logger != nil {
 		m.logger.Info("Scheduler drain phase starting")
 	}
 
-	// Save jobs if persistence is enabled
 	if config != nil && config.PersistenceBackend != PersistenceBackendNone {
-		if err := m.savePersistedJobs(); err != nil {
-			if m.logger != nil {
-				m.logger.Warn("PreStop: failed to save jobs", "error", err)
-			}
+		if err := m.savePersistedJobs(); err != nil && m.logger != nil {
+			m.logger.Warn("PreStop: failed to save jobs", "error", err)
 		}
 	}
 
-	// Stop dispatching new jobs by cancelling the scheduler's context.
-	// Workers will finish in-flight jobs; Stop() handles the full shutdown.
-	if scheduler != nil && scheduler.cancel != nil {
-		scheduler.cancel()
+	// Start is excluded from the same module generation until Stop drains.
+	if scheduler != nil {
+		scheduler.schedulerMutex.Lock()
+		if scheduler.cancel != nil {
+			scheduler.cancel()
+		}
+		scheduler.schedulerMutex.Unlock()
 	}
-
+	m.schedulerLock.Lock()
+	m.drainRequested = true
+	m.schedulerLock.Unlock()
 	return nil
 }
 

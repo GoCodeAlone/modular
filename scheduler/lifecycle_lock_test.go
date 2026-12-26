@@ -148,7 +148,7 @@ func TestSchedulerStopClaimsShutdownBeforePersistence(t *testing.T) {
 
 	select {
 	case err := <-secondStop:
-		require.NoError(t, err)
+		require.ErrorIs(t, err, ErrSchedulerShutdownInProgress)
 	case <-time.After(100 * time.Millisecond):
 		close(handler.release)
 		t.Fatal("second Stop blocked behind first Stop persistence")

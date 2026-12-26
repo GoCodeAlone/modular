@@ -5,20 +5,24 @@ import (
 	"fmt"
 	"sync"
 	"time"
+
+	"github.com/robfig/cron/v3"
 )
 
 // Memory store errors
 var (
-	ErrJobAlreadyExists  = errors.New("job already exists")
-	ErrJobNotFound       = errors.New("job not found")
-	ErrNoExecutionsFound = errors.New("no executions found for job")
-	ErrExecutionNotFound = errors.New("execution not found")
+	ErrJobAlreadyExists    = errors.New("job already exists")
+	ErrJobRevisionConflict = errors.New("job revision conflict")
+	ErrJobNotFound         = errors.New("job not found")
+	ErrNoExecutionsFound   = errors.New("no executions found for job")
+	ErrExecutionNotFound   = errors.New("execution not found")
 )
 
 // MemoryJobStore implements JobStore using in-memory storage
 type MemoryJobStore struct {
 	jobs            map[string]Job
 	jobsMutex       sync.RWMutex
+	nextRevision    uint64
 	executions      map[string][]JobExecution
 	executionsMutex sync.RWMutex
 	retentionPeriod time.Duration
@@ -43,7 +47,7 @@ func (s *MemoryJobStore) AddJob(job Job) error {
 		return fmt.Errorf("%w: %s", ErrJobAlreadyExists, job.ID)
 	}
 
-	s.jobs[job.ID] = job
+	s.putJob(job)
 	return nil
 }
 
@@ -57,8 +61,111 @@ func (s *MemoryJobStore) UpdateJob(job Job) error {
 		return fmt.Errorf("%w: %s", ErrJobNotFound, job.ID)
 	}
 
-	s.jobs[job.ID] = job
+	s.putJob(job)
 	return nil
+}
+
+// putJob assigns a fresh revision while the caller holds jobsMutex.
+func (s *MemoryJobStore) putJob(job Job) Job {
+	s.nextRevision++
+	job.Revision = s.nextRevision
+	s.jobs[job.ID] = cloneJob(job)
+	return cloneJob(job)
+}
+
+func cloneJob(job Job) Job {
+	if job.NextRun != nil {
+		t := *job.NextRun
+		job.NextRun = &t
+	}
+	if job.LastRun != nil {
+		t := *job.LastRun
+		job.LastRun = &t
+	}
+	return job
+}
+
+// CompareAndSwapJob implements the optional atomic job-state contract.
+func (s *MemoryJobStore) CompareAndSwapJob(expectedRevision uint64, job Job) (Job, error) {
+	s.jobsMutex.Lock()
+	defer s.jobsMutex.Unlock()
+	current, exists := s.jobs[job.ID]
+	if !exists {
+		return Job{}, ErrJobNotFound
+	}
+	if expectedRevision == 0 || current.Revision != expectedRevision {
+		return Job{}, ErrJobRevisionConflict
+	}
+	if !validJobTransition(current.Status, job.Status) {
+		return Job{}, ErrJobTransition
+	}
+	return s.putJob(job), nil
+}
+
+// FinalizeJobExecution updates both records under a single lock order.
+func (s *MemoryJobStore) FinalizeJobExecution(expectedRevision uint64, job Job, execution JobExecution) (Job, error) {
+	s.jobsMutex.Lock()
+	defer s.jobsMutex.Unlock()
+	current, exists := s.jobs[job.ID]
+	if !exists {
+		return Job{}, ErrJobNotFound
+	}
+	if expectedRevision == 0 || current.Revision != expectedRevision {
+		return Job{}, ErrJobRevisionConflict
+	}
+	if execution.JobID != job.ID || execution.AttemptID == "" || execution.AttemptID != current.AttemptID ||
+		job.AttemptID != current.AttemptID || execution.EndTime.IsZero() || execution.EndTime.Before(execution.StartTime) {
+		return Job{}, ErrJobTransition
+	}
+	cancelled := current.Status == JobStatusCancelled && job.Status == JobStatusCancelled && execution.Status == string(JobStatusCancelled)
+	if !cancelled && !validRunningFinalization(current, job, execution) {
+		return Job{}, ErrJobTransition
+	}
+	s.executionsMutex.Lock()
+	defer s.executionsMutex.Unlock()
+	history, exists := s.executions[job.ID]
+	if !exists {
+		return Job{}, ErrNoExecutionsFound
+	}
+	for i, existing := range history {
+		if existing.AttemptID != execution.AttemptID || !existing.StartTime.Equal(execution.StartTime) {
+			continue
+		}
+		if existing.Status != string(JobStatusRunning) || !existing.EndTime.IsZero() {
+			return Job{}, ErrJobRevisionConflict
+		}
+		history[i] = execution
+		if cancelled {
+			return cloneJob(current), nil
+		}
+		return s.putJob(job), nil
+	}
+	return Job{}, ErrExecutionNotFound
+}
+
+// validRunningFinalization validates the job state and history status as one
+// transition. A recurrence may advance only to the schedule's next occurrence.
+func validRunningFinalization(current, next Job, execution JobExecution) bool {
+	if current.Status != JobStatusRunning || next.LastRun == nil || !next.LastRun.Equal(execution.EndTime) {
+		return false
+	}
+	switch next.Status {
+	case JobStatusCompleted, JobStatusFailed:
+		return execution.Status == string(next.Status)
+	case JobStatusPending:
+		if !current.IsRecurring || !next.IsRecurring || current.Schedule != next.Schedule || next.NextRun == nil ||
+			(execution.Status != string(JobStatusCompleted) && execution.Status != string(JobStatusFailed)) {
+			return false
+		}
+		schedule, err := cron.ParseStandard(current.Schedule)
+		return err == nil && next.NextRun.Equal(schedule.Next(execution.EndTime))
+	case JobStatusRunning, JobStatusCancelled:
+		// Cancellation changes authority through CAS first; its history
+		// can then close without replacing the cancelled job.
+		return false
+	default:
+		return false
+	}
 }
 
 // GetJob retrieves a job by ID
@@ -71,7 +178,7 @@ func (s *MemoryJobStore) GetJob(jobID string) (Job, error) {
 		return Job{}, fmt.Errorf("%w: %s", ErrJobNotFound, jobID)
 	}
 
-	return job, nil
+	return cloneJob(job), nil
 }
 
 // GetJobs returns all jobs
@@ -81,7 +188,7 @@ func (s *MemoryJobStore) GetJobs() ([]Job, error) {
 
 	jobs := make([]Job, 0, len(s.jobs))
 	for _, job := range s.jobs {
-		jobs = append(jobs, job)
+		jobs = append(jobs, cloneJob(job))
 	}
 
 	return jobs, nil
@@ -95,7 +202,7 @@ func (s *MemoryJobStore) GetPendingJobs() ([]Job, error) {
 	pendingJobs := make([]Job, 0)
 	for _, job := range s.jobs {
 		if job.Status == JobStatusPending {
-			pendingJobs = append(pendingJobs, job)
+			pendingJobs = append(pendingJobs, cloneJob(job))
 		}
 	}
 
@@ -108,12 +215,12 @@ func (s *MemoryJobStore) GetDueJobs(before time.Time) ([]Job, error) {
 	defer s.jobsMutex.Unlock()
 
 	dueJobs := make([]Job, 0)
-	for id, job := range s.jobs {
+	for _, job := range s.jobs {
 		if job.Status == JobStatusPending && job.NextRun != nil && !job.NextRun.After(before) {
 			// Update status to prevent duplicate execution
 			job.Status = JobStatusRunning
 			job.UpdatedAt = time.Now()
-			s.jobs[id] = job
+			job = s.putJob(job)
 
 			dueJobs = append(dueJobs, job)
 		}
@@ -152,7 +259,10 @@ func (s *MemoryJobStore) AddJobExecution(execution JobExecution) error {
 func (s *MemoryJobStore) UpdateJobExecution(execution JobExecution) error {
 	s.executionsMutex.Lock()
 	defer s.executionsMutex.Unlock()
+	return s.updateJobExecution(execution)
+}
 
+func (s *MemoryJobStore) updateJobExecution(execution JobExecution) error {
 	executions, exists := s.executions[execution.JobID]
 	if !exists {
 		return fmt.Errorf("%w: %s", ErrNoExecutionsFound, execution.JobID)
@@ -160,7 +270,8 @@ func (s *MemoryJobStore) UpdateJobExecution(execution JobExecution) error {
 
 	// Find the execution by start time
 	for i, exec := range executions {
-		if exec.StartTime.Equal(execution.StartTime) {
+		if execution.AttemptID != "" && exec.AttemptID == execution.AttemptID ||
+			execution.AttemptID == "" && exec.StartTime.Equal(execution.StartTime) {
 			executions[i] = execution
 			s.executions[execution.JobID] = executions
 			return nil
@@ -224,18 +335,22 @@ func (s *MemoryJobStore) LoadJobs(handler PersistenceHandler) ([]Job, error) {
 	s.jobsMutex.Lock()
 	defer s.jobsMutex.Unlock()
 
+	// Persisted revision watermarks must not collide with a pre-restart
+	// snapshot for a restored ID.
 	for _, job := range jobs {
+		s.nextRevision = max(s.nextRevision, job.Revision)
+	}
+	for i, job := range jobs {
 		// Skip if job already exists
 		if _, exists := s.jobs[job.ID]; exists {
 			continue
 		}
 
-		// Clear job function as it can't be persisted
-		// It will be reinitialized when job is resumed
+		// A callback is not persisted. Running/unknown state cannot be
+		// resumed implicitly, even by callers using the raw memory store.
 		job.JobFunc = nil
-
-		// Add to store
-		s.jobs[job.ID] = job
+		job = recoverStoredJob(job)
+		jobs[i] = s.putJob(job)
 	}
 
 	return jobs, nil
