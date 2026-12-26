@@ -14,6 +14,10 @@ on:
       - '.golangci.yml'
       - '.golangci-lint-version'
       - '.go-lint-version'
+      - 'scripts/resolve-ci-lint-base.sh'
+      - 'scripts/test-resolve-ci-lint-base.sh'
+      - 'scripts/check-module-ci-summary.sh'
+      - 'scripts/test-check-module-ci-summary.sh'
   pull_request:
     branches: [ main ]
     paths:
@@ -24,6 +28,10 @@ on:
       - '.golangci.yml'
       - '.golangci-lint-version'
       - '.go-lint-version'
+      - 'scripts/resolve-ci-lint-base.sh'
+      - 'scripts/test-resolve-ci-lint-base.sh'
+      - 'scripts/check-module-ci-summary.sh'
+      - 'scripts/test-check-module-ci-summary.sh'
   # Allow manual trigger
   workflow_dispatch:
 
@@ -43,9 +51,19 @@ jobs:
         with:
           fetch-depth: 0
 
+      - name: Resolve immutable lint baseline
+        id: lint-base
+        env:
+          CI_EVENT_NAME: ${{ github.event_name }}
+          CI_EVENT_BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before || '' }}
+        run: bash scripts/resolve-ci-lint-base.sh >> "$GITHUB_OUTPUT"
+
       - name: Get modified modules
         id: set-matrix
+        env:
+          CI_BASE_SHA: ${{ steps.lint-base.outputs.base }}
         run: |
+          set -euo pipefail
           # Get all module directories
           ALL_MODULES=$(find modules -maxdepth 1 -mindepth 1 -type d -exec basename {} \; | sort)
           
@@ -53,20 +71,17 @@ jobs:
           if [[ "${{ github.event_name }}" == "workflow_dispatch" || "${{ github.ref }}" == "refs/heads/main" ]]; then
             MODIFIED_MODULES=$ALL_MODULES
           else
-            # For pull requests, check which modules were modified
-            BASE_SHA=$(git merge-base origin/main HEAD)
-            
-            # Get modified files
-            MODIFIED_FILES=$(git diff --name-only "$BASE_SHA" HEAD)
+            # Use the validated event baseline, never a mutable branch tip.
+            MODIFIED_FILES=$(git diff --name-only "$CI_BASE_SHA" HEAD)
             
             # Shared tool/config/workflow changes affect every module, even in mixed PRs.
-            if printf '%s\n' "$MODIFIED_FILES" | grep -Eq '^go\.(mod|sum)$|^\.golangci(\.github)?\.yml$|^\.golangci-lint-version$|^\.go-lint-version$|^\.github/workflows/modules-ci\.yml$'; then
+            if grep -Eq '^go\.(mod|sum)$|^\.golangci(\.github)?\.yml$|^\.golangci-lint-version$|^\.go-lint-version$|^\.github/workflows/modules-ci\.yml$|^scripts/(resolve-ci-lint-base|test-resolve-ci-lint-base|check-module-ci-summary|test-check-module-ci-summary)\.sh$' <<< "$MODIFIED_FILES"; then
               MODIFIED_MODULES=$ALL_MODULES
             else
               # Otherwise, determine which modules were modified
               MODIFIED_MODULES=""
               for MODULE in $ALL_MODULES; do
-                if echo "$MODIFIED_FILES" | grep -q "^modules/$MODULE/"; then
+                if grep -q "^modules/$MODULE/" <<< "$MODIFIED_FILES"; then
                   MODIFIED_MODULES="$MODIFIED_MODULES $MODULE"
                 fi
               done
@@ -205,6 +220,15 @@ jobs:
     name: Lint ${{ matrix.module }}
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Resolve immutable lint baseline
+        id: lint-base
+        env:
+          CI_EVENT_NAME: ${{ github.event_name }}
+          CI_EVENT_BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before || '' }}
+        run: bash scripts/resolve-ci-lint-base.sh >> "$GITHUB_OUTPUT"
 
       - uses: actions/setup-go@v7
         with:
@@ -217,7 +241,7 @@ jobs:
         with:
           version-file: ../../.golangci-lint-version
           working-directory: modules/${{ matrix.module }}
-          args: -c ../../.golangci.github.yml
+          args: -c ../../.golangci.github.yml ${{ steps.lint-base.outputs.args }}
 
       - name: Set lint result
         run: |
@@ -230,45 +254,22 @@ jobs:
             exit 1
           fi
 
-  # This job summarizes the results
+  # Fail-closed aggregate for all applicable module checks.
   modules-summary:
     needs: [test-modules, verify-modules, lint-modules, detect-modules]
     if: always()
     runs-on: ubuntu-latest
     steps:
-      - name: Summary
-        run: |
-          echo "# Module Test Results" >> $GITHUB_STEP_SUMMARY
-          echo "" >> $GITHUB_STEP_SUMMARY
-          
-          test_result="${{ needs.test-modules.result }}"
-          verify_result="${{ needs.verify-modules.result }}"  
-          lint_result="${{ needs.lint-modules.result }}"
-          
-          # Show overall status
-          echo "## Overall Status" >> $GITHUB_STEP_SUMMARY
-          echo "" >> $GITHUB_STEP_SUMMARY
-          echo "| Job Type | Status |" >> $GITHUB_STEP_SUMMARY
-          echo "|----------|--------|" >> $GITHUB_STEP_SUMMARY
-          echo "| Tests | $test_result |" >> $GITHUB_STEP_SUMMARY
-          echo "| Verification | $verify_result |" >> $GITHUB_STEP_SUMMARY
-          echo "| Linting | $lint_result |" >> $GITHUB_STEP_SUMMARY
-          echo "" >> $GITHUB_STEP_SUMMARY
-          
-          # Show modules tested
-          echo "**Modules processed:** $(echo '${{ needs.detect-modules.outputs.modules }}' | jq -r '. | join(", ")')" >> $GITHUB_STEP_SUMMARY
-          echo "" >> $GITHUB_STEP_SUMMARY
-          
-          # Provide guidance
-          echo "## How to Interpret Results" >> $GITHUB_STEP_SUMMARY
-          echo "" >> $GITHUB_STEP_SUMMARY
-          if [ "$test_result" != "success" ] || [ "$verify_result" != "success" ] || [ "$lint_result" != "success" ]; then
-            echo "❌ **Some checks failed.** Check the individual job logs above to see which specific modules failed." >> $GITHUB_STEP_SUMMARY
-            echo "" >> $GITHUB_STEP_SUMMARY
-            echo "- Look for jobs with ❌ or red status indicators" >> $GITHUB_STEP_SUMMARY
-            echo "- Click on failed jobs to see detailed error messages" >> $GITHUB_STEP_SUMMARY
-            echo "- Each module is tested independently" >> $GITHUB_STEP_SUMMARY
-          else
-            echo "✅ **All checks passed!** All modules successfully completed testing, verification, and linting." >> $GITHUB_STEP_SUMMARY
-          fi
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
+      - name: Summary and required module result gate
+        env:
+          CI_DETECT_RESULT: ${{ needs.detect-modules.result }}
+          CI_MODULES_JSON: ${{ needs.detect-modules.outputs.modules }}
+          CI_MATRIX_JSON: ${{ needs.detect-modules.outputs.matrix }}
+          CI_TEST_RESULT: ${{ needs.test-modules.result }}
+          CI_VERIFY_RESULT: ${{ needs.verify-modules.result }}
+          CI_LINT_RESULT: ${{ needs.lint-modules.result }}
+        run: bash scripts/check-module-ci-summary.sh
