@@ -340,6 +340,7 @@ type TenantApplication interface {
 
 // StdApplication represents the core StdApplication container
 type StdApplication struct {
+	recovery            *failedStartRecovery
 	cfgProvider         ConfigProvider
 	cfgSections         map[string]ConfigProvider
 	svcRegistry         ServiceRegistry          // Backwards compatible view
@@ -663,6 +664,11 @@ func (app *StdApplication) Init() error {
 
 // InitWithApp initializes the application with the provided modules, using appToPass as the application instance passed to modules
 func (app *StdApplication) InitWithApp(appToPass Application) error {
+	if r := app.recovery; r != nil {
+		if r.failed || appToPass != app {
+			return errRecoveryState
+		}
+	}
 	// Make Init idempotent: if already initialized, skip re-initialization to avoid
 	// duplicate service registrations and other side effects. This supports tests
 	// and scenarios that may call Init more than once.
@@ -673,6 +679,11 @@ func (app *StdApplication) InitWithApp(appToPass Application) error {
 		return nil
 	}
 
+	if r := app.recovery; r != nil {
+		if err := r.checkOwners(app.moduleRegistry); err != nil {
+			return err
+		}
+	}
 	app.setPhase(PhaseInitializing)
 
 	errs := make([]error, 0)
@@ -715,9 +726,20 @@ func (app *StdApplication) InitWithApp(appToPass Application) error {
 	}
 
 	// Build dependency graph
+	if r := app.recovery; r != nil {
+		if err := r.checkOwners(app.moduleRegistry); err != nil {
+			return errors.Join(errors.Join(errs...), err)
+		}
+	}
 	moduleOrder, depGraph, err := app.resolveDependencies()
 	if err != nil {
 		errs = append(errs, fmt.Errorf("failed to resolve module dependencies: %w", err))
+	}
+
+	if r := app.recovery; r != nil && err == nil {
+		if err := r.freeze(moduleOrder, depGraph); err != nil {
+			return errors.Join(errors.Join(errs...), err)
+		}
 	}
 
 	// Initialize modules in order
@@ -756,6 +778,9 @@ func (app *StdApplication) InitWithApp(appToPass Application) error {
 	} else {
 		// Sequential init (original behavior)
 		for _, moduleName := range moduleOrder {
+			if r := app.recovery; r != nil && app.moduleRegistry[moduleName] != r.owners[moduleName] {
+				return errors.Join(errors.Join(errs...), ErrFailedStartOwnerMismatch)
+			}
 			if initErr := app.initModule(appToPass, moduleName); initErr != nil {
 				errs = append(errs, initErr)
 			}
@@ -781,6 +806,11 @@ func (app *StdApplication) InitWithApp(appToPass Application) error {
 		}
 	}
 
+	if r := app.recovery; r != nil && len(errs) == 0 {
+		if err := r.checkOwners(app.moduleRegistry); err != nil {
+			return err
+		}
+	}
 	// Mark as initialized only after completing Init flow
 	if len(errs) == 0 {
 		app.initialized = true
@@ -822,6 +852,10 @@ func (app *StdApplication) initTenantConfigurations() error {
 
 // Start starts the application
 func (app *StdApplication) Start() error {
+	r := app.recovery
+	if r != nil && (r.failed || !app.initialized || app.Phase() != PhaseInitialized) {
+		return errRecoveryState
+	}
 	app.setPhase(PhaseStarting)
 
 	// Record the start time
@@ -833,13 +867,27 @@ func (app *StdApplication) Start() error {
 	app.cancel = cancel
 
 	// Start modules in dependency order
-	modules, _, err := app.resolveDependencies()
+	if r != nil {
+		if err := r.checkOwners(app.moduleRegistry); err != nil {
+			return r.unwind(app, err)
+		}
+	}
+	modules, graph, err := app.resolveDependencies()
 	if err != nil {
+		if r != nil {
+			return r.unwind(app, err)
+		}
 		return err
+	}
+	if r != nil && !r.unchanged(modules, graph) {
+		return r.unwind(app, ErrFailedStartOwnerMismatch)
 	}
 
 	for _, name := range modules {
 		module := app.moduleRegistry[name]
+		if r != nil && module != r.owners[name] {
+			return r.unwind(app, ErrFailedStartOwnerMismatch)
+		}
 		startableModule, ok := module.(Startable)
 		if !ok {
 			app.logger.Debug("Module does not implement Startable, skipping", "module", name)
@@ -847,7 +895,14 @@ func (app *StdApplication) Start() error {
 		}
 		app.logger.Info("Starting module", "module", name)
 		if err := startableModule.Start(ctx); err != nil {
-			return fmt.Errorf("failed to start module %s: %w", name, err)
+			cause := fmt.Errorf("failed to start module %s: %w", name, err)
+			if r != nil {
+				return r.unwind(app, cause)
+			}
+			return cause
+		}
+		if r != nil {
+			r.started[name] = true
 		}
 	}
 
@@ -861,6 +916,14 @@ func (app *StdApplication) Start() error {
 
 // Stop stops the application
 func (app *StdApplication) Stop() error {
+	if r := app.recovery; r != nil && (r.cleaning || app.Phase() == PhaseStarting) {
+		return errRecoveryState
+	}
+	if r := app.recovery; r != nil && r.failed {
+		r.cleaning = true
+		defer func() { r.cleaning = false }()
+		return r.release(app)
+	}
 	if app.reloadOrchestrator != nil {
 		app.reloadOrchestrator.Stop()
 	}
@@ -1279,6 +1342,9 @@ func (app *StdApplication) resolveDependencies() ([]string, map[string][]string,
 			continue
 		}
 		deps := module.(DependencyAware).Dependencies()
+		if app.recovery != nil {
+			deps = slices.Clone(deps)
+		}
 		graph[name] = deps
 
 		// Track module-level dependency edges
@@ -1390,6 +1456,14 @@ func (app *StdApplication) resolveDependencies() ([]string, map[string][]string,
 	// log result
 	app.logger.Debug("Module initialization order", "order", result)
 
+	if app.recovery != nil {
+		// Match the resolver's set semantics. All adjacency slices here
+		// are detached from the modules that supplied them.
+		for name, deps := range graph {
+			slices.Sort(deps)
+			graph[name] = slices.Compact(deps)
+		}
+	}
 	return result, graph, nil
 }
 

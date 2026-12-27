@@ -13,6 +13,7 @@ type Option func(*ApplicationBuilder) error
 
 // ApplicationBuilder helps construct applications with various decorators and options
 type ApplicationBuilder struct {
+	recovery          *failedStartRecovery
 	baseApp           Application
 	logger            Logger
 	configProvider    ConfigProvider
@@ -59,6 +60,15 @@ func NewApplication(opts ...Option) (Application, error) {
 // Build constructs the final application with all decorators applied
 func (b *ApplicationBuilder) Build() (Application, error) {
 	var app Application
+	var recovery *failedStartRecovery
+	if b.recovery != nil {
+		// Each build gets private lifecycle state, even when reusing an option.
+		spec := *b.recovery
+		if err := spec.bind(b); err != nil {
+			return nil, err
+		}
+		recovery = &spec
+	}
 
 	// Start with base application or create default
 	if b.baseApp != nil {
@@ -79,7 +89,28 @@ func (b *ApplicationBuilder) Build() (Application, error) {
 			app = NewObservableApplication(b.configProvider, b.logger)
 		} else {
 			app = NewStdApplication(b.configProvider, b.logger)
+			if recovery != nil {
+				app.(*StdApplication).recovery = recovery
+			}
 		}
+	}
+
+	// Unwrap decorators to find the underlying StdApplication.
+	baseApp := app
+	for {
+		if dec, ok := baseApp.(ApplicationDecorator); ok {
+			if inner := dec.GetInnerApplication(); inner != nil {
+				baseApp = inner
+				continue
+			}
+		}
+		break
+	}
+
+	// A second builder must not mutate an enrolled application, including
+	// through an existing decorator, before the lifecycle can validate it.
+	if plain, ok := baseApp.(*StdApplication); ok && plain != nil && b.baseApp != nil && plain.recovery != nil {
+		return nil, errInvalidRecovery
 	}
 
 	// Apply config decorators to the base config provider
@@ -114,18 +145,6 @@ func (b *ApplicationBuilder) Build() (Application, error) {
 		if err := app.RegisterService("tenant.guard", b.tenantGuard); err != nil {
 			return nil, fmt.Errorf("failed to register tenant guard service: %w", err)
 		}
-	}
-
-	// Unwrap decorators to find the underlying StdApplication.
-	baseApp := app
-	for {
-		if dec, ok := baseApp.(ApplicationDecorator); ok {
-			if inner := dec.GetInnerApplication(); inner != nil {
-				baseApp = inner
-				continue
-			}
-		}
-		break
 	}
 
 	// Propagate config-driven dependency hints
