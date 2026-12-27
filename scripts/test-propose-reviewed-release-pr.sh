@@ -142,7 +142,32 @@ for value, expected in [('v1.2.3', 'v1.2.3'), ('1.2.3', 'v1.2.3'), ('v0.0.0', 'v
     assert not marker.exists(), value
 assert "CORE_INPUT: ${{ inputs.coreVersion || github.event.inputs.coreVersion }}" in bump
 assert 'CORE=${{' not in bump
-assert bump.count('CORE: ${{ steps.ver.outputs.core_version }}') == 3
+assert bump.count('CORE: ${{ steps.ver.outputs.core_version }}') == 2
 print('PASS 12 exact version-shell inputs, including metacharacters/newlines')
+# Actual source guard must retain intentionally supported historical docs.
+assert 'Update documentation version references' not in bump
+assert "find . -name '*.md'" not in bump
+doc_guard = textwrap.dedent(bump.split('      - name: Preserve reviewed documentation version claims\n',1)[1].split('        run: |\n',1)[1].split('      - name: Propose dependency update PR',1)[0])
+for mode, expected in [('clean', True), ('module-only', True), ('tracked-doc', False), ('staged-doc', False), ('untracked-doc', False), ('deleted-doc', False)]:
+    case = tmp / ('doc-guard-' + mode); case.mkdir()
+    def git_doc(*args): subprocess.run(['git', *args], cwd=case, check=True, capture_output=True)
+    git_doc('init','-q'); git_doc('config','user.email','test@example.invalid'); git_doc('config','user.name','test')
+    git_doc('config','commit.gpgsign','false')
+    doc = case/'cmd/modcli/README.md'; doc.parent.mkdir(parents=True)
+    historical = 'New standalone modules use github.com/GoCodeAlone/modular v1.15.1.\n'
+    doc.write_text(historical)
+    mod = case/'go.mod'; mod.write_text('module example.invalid/test\n')
+    git_doc('add','.'); git_doc('commit','-qm','initial')
+    if mode == 'module-only': mod.write_text('module example.invalid/test\n// changed\n')
+    elif mode in ('tracked-doc','staged-doc'):
+        doc.write_text(historical.replace('v1.15.1','v1.16.0'))
+        if mode == 'staged-doc': git_doc('add',str(doc.relative_to(case)))
+    elif mode == 'untracked-doc': (case/'new.md').write_text('unexpected')
+    elif mode == 'deleted-doc': doc.unlink()
+    pre = {x.relative_to(case):x.read_bytes() for x in case.rglob('*.md')}
+    proc = subprocess.run(['bash','-c',doc_guard], cwd=case, capture_output=True, text=True)
+    assert (proc.returncode == 0) == expected, (mode, proc.stderr)
+    assert {x.relative_to(case):x.read_bytes() for x in case.rglob('*.md')} == pre
+    print('PASS docs preservation: '+mode)
 PYTEST
 printf 'PASS: no-op, proposed, existing review, orphan refusal; reviewed prerequisite gates and main preservation\n'
