@@ -142,6 +142,7 @@ const ServiceName = "eventbus.provider"
 //
 // Event processing is thread-safe and supports concurrent publishers and subscribers.
 type EventBusModule struct {
+	owned     *ownedLifecycle
 	name      string
 	config    *EventBusConfig
 	logger    modular.Logger
@@ -227,13 +228,33 @@ func (m *EventBusModule) RegisterConfig(app modular.Application) error {
 //   - "kinesis": AWS Kinesis streams
 //   - "custom": Custom engine implementations
 func (m *EventBusModule) Init(app modular.Application) error {
+	if m.owned != nil {
+		if !m.owned.transition.CompareAndSwap(false, true) {
+			return ErrEngineLifecycleBusy
+		}
+		defer m.owned.transition.Store(false)
+		if m.router != nil {
+			return ErrEnginePlanUsed
+		}
+	}
 	// Retrieve the registered config section for access
 	cfg, err := app.GetConfigSection(m.name)
 	if err != nil {
 		return fmt.Errorf("failed to get config section '%s': %w", m.name, err)
 	}
 
-	m.config = cfg.GetConfig().(*EventBusConfig)
+	if m.owned != nil {
+		if cfg == nil {
+			return ErrInvalidEngineBinding
+		}
+		typed, ok := cfg.GetConfig().(*EventBusConfig)
+		if !ok || typed == nil || !typed.IsMultiEngine() {
+			return ErrInvalidEngineBinding
+		}
+		m.config = typed
+	} else {
+		m.config = cfg.GetConfig().(*EventBusConfig)
+	}
 	m.logger = app.Logger()
 
 	// Validate configuration
@@ -242,7 +263,11 @@ func (m *EventBusModule) Init(app modular.Application) error {
 	}
 
 	// Initialize the engine router
-	m.router, err = NewEngineRouter(m.config)
+	if m.owned != nil {
+		m.router, err = m.owned.router(m.config)
+	} else {
+		m.router, err = NewEngineRouter(m.config)
+	}
 	if err != nil {
 		return fmt.Errorf("failed to create engine router: %w", err)
 	}
@@ -286,6 +311,9 @@ func (m *EventBusModule) Init(app modular.Application) error {
 //
 // This method is thread-safe and can be called multiple times safely.
 func (m *EventBusModule) Start(ctx context.Context) error {
+	if m.owned != nil {
+		return m.owned.change(ctx, m, true)
+	}
 	m.logger.Info("Starting event bus module")
 
 	m.mutex.Lock()
@@ -357,6 +385,9 @@ func (m *EventBusModule) Start(ctx context.Context) error {
 //
 // This method is thread-safe and can be called multiple times safely.
 func (m *EventBusModule) Stop(ctx context.Context) error {
+	if m.owned != nil {
+		return m.owned.change(ctx, m, false)
+	}
 	m.logger.Info("Stopping event bus module")
 
 	m.mutex.Lock()
@@ -441,6 +472,9 @@ func (m *EventBusModule) Constructor() modular.ModuleConstructor {
 //	err := eventBus.Publish(ctx, "user.created", userData)
 //	err := eventBus.Publish(ctx, "order.payment.failed", paymentData)
 func (m *EventBusModule) Publish(ctx context.Context, topic string, payload interface{}) error {
+	if m.owned != nil && !m.isStarted.Load() {
+		return ErrEventBusNotStarted
+	}
 	event := cevent.New()
 	event.SetType(topic)
 	event.SetSource(m.config.Source)
@@ -494,6 +528,9 @@ func (m *EventBusModule) Publish(ctx context.Context, topic string, payload inte
 //	    return updateLastLoginTime(user.ID)
 //	})
 func (m *EventBusModule) Subscribe(ctx context.Context, topic string, handler EventHandler) (Subscription, error) {
+	if m.owned != nil && !m.isStarted.Load() {
+		return nil, ErrEventBusNotStarted
+	}
 	sub, err := m.router.Subscribe(ctx, topic, handler)
 	if err != nil {
 		return nil, fmt.Errorf("subscribing to topic %s: %w", topic, err)
@@ -532,6 +569,9 @@ func (m *EventBusModule) Subscribe(ctx context.Context, topic string, handler Ev
 //	    return generateThumbnails(imageData)
 //	})
 func (m *EventBusModule) SubscribeAsync(ctx context.Context, topic string, handler EventHandler) (Subscription, error) {
+	if m.owned != nil && !m.isStarted.Load() {
+		return nil, ErrEventBusNotStarted
+	}
 	sub, err := m.router.SubscribeAsync(ctx, topic, handler)
 	if err != nil {
 		return nil, fmt.Errorf("subscribing async to topic %s: %w", topic, err)
@@ -558,6 +598,15 @@ func (m *EventBusModule) SubscribeAsync(ctx context.Context, topic string, handl
 //
 //	err := eventBus.Unsubscribe(ctx, subscription)
 func (m *EventBusModule) Unsubscribe(ctx context.Context, subscription Subscription) error {
+	if m.owned != nil {
+		if !m.isStarted.Load() {
+			return ErrEventBusNotStarted
+		}
+		s, ok := subscription.(*ownedSubscription)
+		if !ok || s == nil || s.owner != m.owned {
+			return ErrSubscriptionNotFound
+		}
+	}
 	// Store subscription info before unsubscribing
 	topic := subscription.Topic()
 	subscriptionID := subscription.ID()
@@ -588,6 +637,9 @@ func (m *EventBusModule) Unsubscribe(ctx context.Context, subscription Subscript
 //	    fmt.Printf("Topic: %s, Subscribers: %d\n", topic, count)
 //	}
 func (m *EventBusModule) Topics() []string {
+	if m.owned != nil && !m.isStarted.Load() {
+		return nil
+	}
 	return m.router.Topics()
 }
 
@@ -602,6 +654,9 @@ func (m *EventBusModule) Topics() []string {
 //	    log.Warn("No subscribers for user creation events")
 //	}
 func (m *EventBusModule) SubscriberCount(topic string) int {
+	if m.owned != nil && !m.isStarted.Load() {
+		return 0
+	}
 	return m.router.SubscriberCount(topic)
 }
 

@@ -44,6 +44,7 @@ func GetRegisteredEngines() []string {
 
 // EngineRouter manages multiple event bus engines and routes events based on configuration.
 type EngineRouter struct {
+	owned         *ownedLifecycle
 	engines       map[string]EventBus // Map of engine name to EventBus instance
 	routing       []RoutingRule       // Routing rules in order of precedence
 	defaultEngine string              // Default engine name for unmatched topics
@@ -103,6 +104,9 @@ func createEngine(engineType string, config map[string]interface{}) (EventBus, e
 // SetModuleReference sets the module reference for all memory event buses
 // This enables memory engines to emit events through the module
 func (r *EngineRouter) SetModuleReference(module *EventBusModule) {
+	if r.owned != nil {
+		return
+	}
 	for _, engine := range r.engines {
 		if memoryEngine, ok := engine.(*MemoryEventBus); ok {
 			memoryEngine.SetModule(module)
@@ -115,6 +119,9 @@ func (r *EngineRouter) SetModuleReference(module *EventBusModule) {
 
 // Start starts all managed engines.
 func (r *EngineRouter) Start(ctx context.Context) error {
+	if r.owned != nil {
+		return r.owned.change(ctx, nil, true)
+	}
 	for name, engine := range r.engines {
 		if err := engine.Start(ctx); err != nil {
 			return fmt.Errorf("failed to start engine %s: %w", name, err)
@@ -125,6 +132,9 @@ func (r *EngineRouter) Start(ctx context.Context) error {
 
 // Stop stops all managed engines.
 func (r *EngineRouter) Stop(ctx context.Context) error {
+	if r.owned != nil {
+		return r.owned.change(ctx, nil, false)
+	}
 	var lastError error
 	for name, engine := range r.engines {
 		if err := engine.Stop(ctx); err != nil {
@@ -136,6 +146,10 @@ func (r *EngineRouter) Stop(ctx context.Context) error {
 
 // Publish publishes an event to the appropriate engine based on routing rules.
 func (r *EngineRouter) Publish(ctx context.Context, event Event) error {
+	if !r.owned.admit() {
+		return ErrEventBusNotStarted
+	}
+	defer r.owned.leave()
 	engineName := r.getEngineForTopic(event.Type())
 	engine, exists := r.engines[engineName]
 	if !exists {
@@ -151,6 +165,10 @@ func (r *EngineRouter) Publish(ctx context.Context, event Event) error {
 // Subscribe subscribes to a topic using the appropriate engine.
 // The subscription is created on the engine that handles the specified topic.
 func (r *EngineRouter) Subscribe(ctx context.Context, topic string, handler EventHandler) (Subscription, error) {
+	if !r.owned.admit() {
+		return nil, ErrEventBusNotStarted
+	}
+	defer r.owned.leave()
 	engineName := r.getEngineForTopic(topic)
 	engine, exists := r.engines[engineName]
 	if !exists {
@@ -161,11 +179,18 @@ func (r *EngineRouter) Subscribe(ctx context.Context, topic string, handler Even
 	if err != nil {
 		return nil, fmt.Errorf("subscribing to engine %s: %w", engineName, err)
 	}
+	if r.owned != nil {
+		return r.owned.wrap(engine, sub)
+	}
 	return sub, nil
 }
 
 // SubscribeAsync subscribes to a topic asynchronously using the appropriate engine.
 func (r *EngineRouter) SubscribeAsync(ctx context.Context, topic string, handler EventHandler) (Subscription, error) {
+	if !r.owned.admit() {
+		return nil, ErrEventBusNotStarted
+	}
+	defer r.owned.leave()
 	engineName := r.getEngineForTopic(topic)
 	engine, exists := r.engines[engineName]
 	if !exists {
@@ -176,11 +201,28 @@ func (r *EngineRouter) SubscribeAsync(ctx context.Context, topic string, handler
 	if err != nil {
 		return nil, fmt.Errorf("async subscribing to engine %s: %w", engineName, err)
 	}
+	if r.owned != nil {
+		return r.owned.wrap(engine, sub)
+	}
 	return sub, nil
 }
 
 // Unsubscribe removes a subscription from its engine.
 func (r *EngineRouter) Unsubscribe(ctx context.Context, subscription Subscription) error {
+	if r.owned != nil {
+		if !r.owned.admit() {
+			return ErrEventBusNotStarted
+		}
+		defer r.owned.leave()
+		s, ok := subscription.(*ownedSubscription)
+		if !ok || s == nil || s.owner != r.owned {
+			return ErrSubscriptionNotFound
+		}
+		if err := s.engine.Unsubscribe(ctx, s.sub); err != nil {
+			return fmt.Errorf("unsubscribing from owned engine: %w", err)
+		}
+		return nil
+	}
 	// Try to unsubscribe from all engines - one of them should handle it
 	for _, engine := range r.engines {
 		err := engine.Unsubscribe(ctx, subscription)
@@ -194,6 +236,10 @@ func (r *EngineRouter) Unsubscribe(ctx context.Context, subscription Subscriptio
 
 // Topics returns all active topics from all engines.
 func (r *EngineRouter) Topics() []string {
+	if !r.owned.admit() {
+		return nil
+	}
+	defer r.owned.leave()
 	topicSet := make(map[string]bool)
 	for _, engine := range r.engines {
 		topics := engine.Topics()
@@ -211,6 +257,10 @@ func (r *EngineRouter) Topics() []string {
 
 // SubscriberCount returns the total number of subscribers for a topic across all engines.
 func (r *EngineRouter) SubscriberCount(topic string) int {
+	if !r.owned.admit() {
+		return 0
+	}
+	defer r.owned.leave()
 	total := 0
 	for _, engine := range r.engines {
 		total += engine.SubscriberCount(topic)
@@ -280,6 +330,10 @@ type statsProvider interface {
 // keeping the method safe to call in multi-engine configurations mixing
 // different backend types.
 func (r *EngineRouter) CollectStats() (delivered uint64, dropped uint64) {
+	if !r.owned.admit() {
+		return 0, 0
+	}
+	defer r.owned.leave()
 	for _, engine := range r.engines {
 		if sp, ok := engine.(statsProvider); ok {
 			d, dr := sp.Stats()
@@ -297,6 +351,10 @@ func (r *EngineRouter) CollectStats() (delivered uint64, dropped uint64) {
 // engine details elsewhere.
 func (r *EngineRouter) CollectPerEngineStats() map[string]DeliveryStats {
 	stats := make(map[string]DeliveryStats)
+	if !r.owned.admit() {
+		return stats
+	}
+	defer r.owned.leave()
 	for name, engine := range r.engines {
 		if sp, ok := engine.(statsProvider); ok {
 			d, dr := sp.Stats()

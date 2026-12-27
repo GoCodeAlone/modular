@@ -372,6 +372,32 @@ engines:
       customSetting: "value"
 ```
 
+### Opting into startup recovery
+
+Existing constructors and configuration keep their current lifecycle. To opt in,
+register the result of `NewOwnedModule(bindings)` or use
+`NewOwnedEngineRouter(config, bindings)` standalone. Supply one `EngineBinding`
+per named `custom` engine with no engine-specific config. Set `Owned: true`
+only for fresh, inert, exclusive custom pointers. Built-ins, borrowed engines
+and implicit factories are unsupported. Instances start in configuration order.
+Only the module controls a module-bound router.
+
+Keep the context passed to `Start` alive through shutdown. After a successful
+start, call `Stop` explicitly with a separate shutdown context before canceling
+the lifetime context. Canceling the lifetime context alone cancels the engines'
+contexts while the router still accepts calls.
+
+Provide a cooperative `CleanupFailedStart` for each engine. On startup failure
+the router cancels the failed child and calls that hook, then cancels and stops
+prior successes in reverse order. Cleanup has a separate 30-second total budget.
+Normal Stop closes admission and drains calls before shutdown within the caller's
+deadline, capped at 30 seconds. Callbacks must respect deadlines, join workers
+and confirm release before returning nil. Avoid calling Stop from delivery callbacks.
+If `errors.Is(err, eventbus.ErrEngineReleasePending)`, keep the owner isolated
+and reconcile externally. No cleanup is replayed. After confirmed teardown,
+retry with a new owner and fresh bindings. Rolling back uses the original
+constructors with fresh instances.
+
 ## Examples
 
 ### Multi-Engine Application
