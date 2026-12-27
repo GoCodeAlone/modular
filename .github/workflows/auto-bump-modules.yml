@@ -124,16 +124,13 @@ jobs:
             (cd cmd/modcli && go mod tidy)
           fi
 
-      - name: Update documentation version references
-        env:
-          CORE: ${{ steps.ver.outputs.core_version }}
+      - name: Preserve reviewed documentation version claims
         run: |
           set -euo pipefail
-          OLD=$(git grep -h -o 'github.com/GoCodeAlone/modular v[0-9]\+\.[0-9]\+\.[0-9]\+' -- '*.md' | grep -Fv "$CORE" | head -n1 | awk '{print $1}' || true)
-          # Replace any explicit old version with current in markdown examples
-          if [ -n "$OLD" ]; then
-            find . -name '*.md' -print0 | xargs -0 sed -i "" -E "s#github.com/GoCodeAlone/modular v[0-9]+\.[0-9]+\.[0-9]+#github.com/GoCodeAlone/modular ${CORE}#g" || find . -name '*.md' -print0 | xargs -0 sed -i -E "s#github.com/GoCodeAlone/modular v[0-9]+\.[0-9]+\.[0-9]+#github.com/GoCodeAlone/modular ${CORE}#g"
-          fi
+          # Documentation may intentionally pin an older compatible release
+          # (e.g. the qualified CLI generator floor). Never rewrite it here.
+          observed=$(git status --porcelain=v1 --untracked-files=all -- '*.md')
+          test -z "$observed"
 
       - name: Propose dependency update PR
         id: pr
@@ -143,7 +140,7 @@ jobs:
         run: |
           bash scripts/propose-reviewed-release-pr.sh "auto/bump-modules-${CORE}" \
             "chore: bump module dependencies to ${CORE}" \
-            "Automated update of module go.mod files and docs to ${CORE}."
+            "Automated update of module and example Go dependency metadata to ${CORE}; documentation unchanged."
 
       - name: Run full tests (core + modules + examples + CLI)
         if: steps.pr.outputs.created == 'true'
