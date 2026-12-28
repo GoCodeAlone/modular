@@ -268,6 +268,46 @@ still linearize from an earlier snapshot; this is not optimistic locking,
 transactional compare-and-swap, or revocation of already issued tokens. A
 future default switch would require a separately reviewed versioned migration.
 
+### Issue first-party pairs directly
+
+For a new local issuer, bind a dedicated, randomly generated HS256 key
+(at least 32 bytes), a populated `NewSnapshotMemoryUserStore` and a trusted,
+concurrency-safe clock. Keep this key separate from legacy and external keys.
+Authenticate the exact subject before calling `IssuePair`.
+
+```go
+issuer, err := auth.NewFirstPartyIssuer(auth.FirstPartyIssuerOptions{
+    Key: key, Users: users, Clock: time.Now,
+    Access: jwtpolicy.FirstPartyPolicy{
+        Purpose: jwtpolicy.Access, Issuer: "accounts", Audience: "api", MaxLifetime: 15*time.Minute,
+    },
+    Refresh: jwtpolicy.FirstPartyPolicy{
+        Purpose: jwtpolicy.Refresh, Issuer: "accounts", Audience: "renewal", MaxLifetime: 24*time.Hour,
+    },
+})
+if err != nil { return err }
+pair, err := issuer.IssuePair(ctx, authenticatedID)
+if err != nil { return err }
+claims, err := issuer.Verify(jwtpolicy.Access, pair.AccessToken)
+if err != nil { return err }
+// Application code checks current identity, revocation and authorization.
+return authorizeCurrentSubject(ctx, claims.Subject)
+```
+
+Use distinct audiences and positive whole-second lifetimes up to 24 hours
+for access and seven days for refresh. Leeway defaults to zero and cannot
+exceed five minutes or the corresponding lifetime. Both tokens share one
+issue second. `ExpiresIn` is the nominal access lifetime in seconds.
+Eligibility reflects the active user at lookup. Later deactivation blocks
+new issuance but does not revoke a signed pair. Verification never reads
+the store. Select purpose and issuer independently of token contents.
+
+This direct API leaves service registration, events, legacy refresh and
+YAML unchanged. Before adoption, inventory clients, establish a finite
+reissue or reauthentication deadline and plan key rotation and revocation.
+Keep legacy traffic on its own route. Never retry a strict refusal there.
+See the [signed token policy](jwtpolicy/README.md) for wire limits.
+
 ## API Reference
 
 ### AuthService Interface
