@@ -228,13 +228,13 @@ if err != nil {
 app.RegisterModule(authModule)
 ```
 
-The explicit factory retains the same store through both framework lifecycle
-phases. It rejects nil/legacy stores (`ErrSnapshotUserStoreRequired`) and a
-contradictory named `user_store` (`ErrSnapshotUserStoreConflict`). No named
-registration is necessary. The existing generic named dependency path can be
-recreated by module initialization after service injection; that older
-lifecycle behavior is not changed by this opt-in. Use the explicit factory for
-this migration rather than relying on a named registration alone.
+`Constructor` checks that each supplied `user_store` and `session_store` is
+non-nil and implements its respective interface. `Init` retains those same
+instances. With `NewModule`, each omitted store gets its legacy in-memory
+default. `NewModuleWithSnapshotUserStore` returns `ErrSnapshotUserStoreRequired`
+for a nil or legacy store. It binds the snapshot store without requiring a
+named registration. If you also register `user_store`, it must be that same
+instance or `Constructor` returns `ErrSnapshotUserStoreConflict`.
 
 The opt-in store detaches records on create, update, and both retrieval
 methods, including role/permission slices, last-login time, and supported
