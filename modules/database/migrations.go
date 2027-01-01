@@ -3,6 +3,7 @@ package database
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"regexp"
 	"sort"
@@ -132,6 +133,10 @@ func (m *migrationServiceImpl) GetAppliedMigrations(ctx context.Context) ([]stri
 
 // RunMigration executes a migration and tracks it
 func (m *migrationServiceImpl) RunMigration(ctx context.Context, migration Migration) error {
+	// Reject an invalid tracking identifier before a transaction or migration SQL.
+	if err := validateTableName(m.tableName); err != nil {
+		return fmt.Errorf("invalid table name for migration record: %w", err)
+	}
 	startTime := time.Now()
 
 	// Emit migration started event
@@ -163,11 +168,11 @@ func (m *migrationServiceImpl) RunMigration(ctx context.Context, migration Migra
 		return fmt.Errorf("failed to begin migration transaction: %w", err)
 	}
 
+	// Rollback covers every exit, including any future early return or panic.
+	// A successful Commit has already settled the transaction.
 	defer func() {
-		if err != nil {
-			if rollbackErr := tx.Rollback(); rollbackErr != nil {
-				logEmissionError("transaction rollback", rollbackErr)
-			}
+		if rollbackErr := tx.Rollback(); rollbackErr != nil && !errors.Is(rollbackErr, sql.ErrTxDone) {
+			logEmissionError("transaction rollback", rollbackErr)
 		}
 	}()
 
@@ -190,11 +195,7 @@ func (m *migrationServiceImpl) RunMigration(ctx context.Context, migration Migra
 	}
 
 	// Record the migration as applied
-	// Validate table name to prevent SQL injection
-	if err := validateTableName(m.tableName); err != nil {
-		return fmt.Errorf("invalid table name for migration record: %w", err)
-	}
-	// #nosec G201 - table name is validated above
+	// #nosec G201 - table name is validated before opening the transaction
 	recordQuery := fmt.Sprintf("INSERT INTO %s (id, version) VALUES (?, ?)", m.tableName)
 	_, err = tx.ExecContext(ctx, recordQuery, migration.ID, migration.Version)
 	if err != nil {

@@ -652,3 +652,123 @@ func BenchmarkDatabaseService_Query(b *testing.B) {
 		}
 	}
 }
+
+func TestModuleDefaultDatabaseBeforeInit(t *testing.T) {
+	m := NewModule()
+	if m.GetDefaultConnection() != nil || m.GetDefaultService() != nil {
+		t.Error("uninitialized module selected a database")
+	}
+}
+
+func TestModuleDefaultDatabaseAuthority(t *testing.T) {
+	for _, defaultName := range []string{"", "primary"} {
+		t.Run("default="+defaultName, func(t *testing.T) {
+			m := NewModule()
+			app := NewMockApplication()
+			app.RegisterConfigSection("database", &MockConfigProvider{config: &Config{
+				Default: defaultName,
+				Connections: map[string]*ConnectionConfig{
+					"primary":   {Driver: "sqlite", DSN: ":memory:", MaxOpenConnections: 1},
+					"secondary": {Driver: "sqlite", DSN: ":memory:", MaxOpenConnections: 1},
+				},
+			}})
+			require.NoError(t, m.Init(app))
+			t.Cleanup(func() { require.NoError(t, m.Stop(context.Background())) })
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			primary, found := m.GetService("primary")
+			require.True(t, found)
+			secondary, found := m.GetService("secondary")
+			require.True(t, found)
+			for _, service := range []DatabaseService{primary, secondary} {
+				_, err := service.ExecContext(ctx, "CREATE TABLE fixture (id INTEGER PRIMARY KEY)")
+				require.NoError(t, err)
+			}
+			lazy := &lazyDefaultService{module: m}
+			_, err := lazy.ExecContext(ctx, "INSERT INTO fixture (id) VALUES (?)", 1)
+			expectedPrimary := 0
+			if defaultName == "primary" {
+				require.NoError(t, err)
+				assert.Same(t, primary, m.GetDefaultService())
+				assert.Same(t, primary.DB(), m.GetDefaultConnection())
+				// The public QueryRow contract is a directly scanned *sql.Row.
+				var selected int
+				require.NoError(t, lazy.QueryRowContext(ctx, "SELECT id FROM fixture").Scan(&selected))
+				assert.Equal(t, 1, selected)
+				expectedPrimary = 1
+			} else {
+				assert.ErrorIs(t, err, ErrNoDefaultService)
+				assert.Nil(t, m.GetDefaultService())
+				assert.Nil(t, m.GetDefaultConnection())
+			}
+			var count int
+			require.NoError(t, primary.QueryRowContext(ctx, "SELECT COUNT(*) FROM fixture").Scan(&count))
+			assert.Equal(t, expectedPrimary, count, "primary received wrong number of mutations")
+			require.NoError(t, secondary.QueryRowContext(ctx, "SELECT COUNT(*) FROM fixture").Scan(&count))
+			assert.Zero(t, count, "secondary received an unauthorized mutation")
+		})
+	}
+}
+
+func TestModuleRejectsMissingDefaultBeforeConnection(t *testing.T) {
+	m := NewModule()
+	app := NewMockApplication()
+	app.RegisterConfigSection("database", &MockConfigProvider{config: &Config{
+		Default: "missing",
+		Connections: map[string]*ConnectionConfig{
+			"primary":   {Driver: "sqlite", DSN: ":memory:", MaxOpenConnections: 1},
+			"secondary": {Driver: "sqlite", DSN: ":memory:", MaxOpenConnections: 1},
+		},
+	}})
+	t.Cleanup(func() { require.NoError(t, m.Stop(context.Background())) })
+	err := m.Init(app)
+	if err == nil {
+		t.Error("missing default accepted")
+	} else if err.Error() != "configured default database connection is missing" {
+		t.Errorf("unexpected refusal: %v", err)
+	}
+	if m.config != nil || len(m.GetConnections()) != 0 || m.GetDefaultConnection() != nil || m.GetDefaultService() != nil {
+		t.Error("invalid default published configuration or connection")
+	}
+	if _, found := m.GetService("primary"); found {
+		t.Error("invalid initialization opened a named database")
+	}
+}
+
+func TestModuleRejectsNilConnectionBeforeConnection(t *testing.T) {
+	m := NewModule()
+	app := NewMockApplication()
+	app.RegisterConfigSection("database", &MockConfigProvider{config: &Config{
+		Default:     "invalid",
+		Connections: map[string]*ConnectionConfig{"invalid": nil},
+	}})
+	t.Cleanup(func() { require.NoError(t, m.Stop(context.Background())) })
+	defer func() {
+		if r := recover(); r != nil {
+			t.Errorf("nil connection panicked instead of validation: %v", r)
+		}
+	}()
+	if err := m.Init(app); err == nil || err.Error() != ErrInvalidConfigType.Error() {
+		t.Errorf("nil connection was not rejected before initialization: %v", err)
+	}
+	if m.config != nil || len(m.GetConnections()) != 0 {
+		t.Error("invalid connection published configuration or connection")
+	}
+}
+
+func TestModuleRejectsNilTypedConfig(t *testing.T) {
+	m := NewModule()
+	app := NewMockApplication()
+	app.RegisterConfigSection("database", &MockConfigProvider{config: (*Config)(nil)})
+	defer func() {
+		if r := recover(); r != nil {
+			t.Errorf("nil typed config panicked instead of validation: %v", r)
+		}
+	}()
+	if err := m.Init(app); err == nil || err.Error() != ErrInvalidConfigType.Error() {
+		t.Errorf("nil typed config was not rejected: %v", err)
+	}
+	if m.config != nil || len(m.GetConnections()) != 0 {
+		t.Error("nil typed config published connection state")
+	}
+}
