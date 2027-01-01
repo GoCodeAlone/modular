@@ -56,6 +56,8 @@ func TestDatabaseModuleWithInstanceAwareConfiguration(t *testing.T) {
 	config, ok := configProvider.GetConfig().(*Config)
 	require.True(t, ok, "Config should be of type *Config")
 
+	// This fixture uses named connections only, with no default database.
+	config.Default = ""
 	// Set up empty connections - these should be populated by the instance-aware feeder
 	config.Connections = map[string]*ConnectionConfig{
 		"main":     {},

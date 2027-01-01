@@ -79,3 +79,62 @@ func TestMigrationService_TableNameValidation(t *testing.T) {
 		t.Fatalf("expected validation error for invalid table name")
 	}
 }
+
+func TestMigrationInvalidTrackingNameDoesNotHoldOrExecute(t *testing.T) {
+	db := openTestDB(t)
+	db.SetMaxOpenConns(1)
+	db.SetMaxIdleConns(1)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if err := db.PingContext(ctx); err != nil {
+		t.Fatal(err)
+	}
+	svc := &migrationServiceImpl{db: db, tableName: "invalid-name!"}
+	if err := svc.RunMigration(ctx, Migration{ID: "fixture", Version: "001", SQL: "CREATE TABLE should_not_exist (id INTEGER)"}); err == nil {
+		t.Fatal("invalid tracking name accepted")
+	}
+	if inUse := db.Stats().InUse; inUse != 0 {
+		t.Errorf("invalid tracking name retained %d in-use connections", inUse)
+		cancel()
+		return
+	}
+	var count int
+	if err := db.QueryRowContext(ctx, "SELECT COUNT(*) FROM sqlite_master WHERE type = ? AND name = ?", "table", "should_not_exist").Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	if count != 0 {
+		t.Fatal("invalid tracking name executed migration SQL")
+	}
+}
+
+func TestMigrationRecordFailureRollsBackSQL(t *testing.T) {
+	db := openTestDB(t)
+	db.SetMaxOpenConns(1)
+	db.SetMaxIdleConns(1)
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	svc := NewMigrationService(db, nil)
+	if err := svc.CreateMigrationsTable(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.RunMigration(ctx, Migration{ID: "fixture", Version: "001", SQL: "CREATE TABLE initial (id INTEGER)"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.RunMigration(ctx, Migration{ID: "fixture", Version: "002", SQL: "CREATE TABLE should_roll_back (id INTEGER)"}); err == nil {
+		t.Fatal("duplicate tracking row accepted")
+	}
+	if inUse := db.Stats().InUse; inUse != 0 {
+		t.Fatalf("failed migration retained %d in-use connections", inUse)
+	}
+	var count int
+	if err := db.QueryRowContext(ctx, "SELECT COUNT(*) FROM sqlite_master WHERE type = ? AND name = ?", "table", "should_roll_back").Scan(&count); err != nil {
+		t.Fatal(err)
+	}
+	if count != 0 {
+		t.Fatal("migration SQL remained after record failure")
+	}
+	ids, err := svc.GetAppliedMigrations(ctx)
+	if err != nil || len(ids) != 1 || ids[0] != "fixture" {
+		t.Fatalf("tracking ledger changed after failure: %v %v", ids, err)
+	}
+}

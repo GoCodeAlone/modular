@@ -437,6 +437,7 @@ var (
 	ErrInvalidConfigType = errors.New("invalid config type for database module")
 	ErrMissingDriver     = errors.New("database connection missing driver")
 	ErrMissingDSN        = errors.New("database connection missing DSN")
+	ErrMissingDefault    = errors.New("configured default database connection is missing")
 )
 
 // NewModule creates a new database module instance.
@@ -523,7 +524,26 @@ func (m *Module) Init(app modular.Application) error {
 		}
 	}
 
+	// An empty connection inventory is the existing disabled-module
+	// configuration (RegisterConfig supplies "default"). With configured
+	// named databases, a selected default must exist before any connection
+	// or event is created. An empty default allows named-only access.
+	if cfg == nil {
+		return ErrInvalidConfigType
+	}
+	if len(cfg.Connections) > 0 && cfg.Default != "" {
+		if _, ok := cfg.Connections[cfg.Default]; !ok {
+			return ErrMissingDefault
+		}
+	}
+	for _, conn := range cfg.Connections {
+		if conn == nil {
+			return ErrInvalidConfigType
+		}
+	}
+	m.connMu.Lock()
 	m.config = cfg
+	m.connMu.Unlock()
 
 	// Emit config loaded event
 	event := modular.NewCloudEvent(EventTypeConfigLoaded, "database-module", map[string]interface{}{
@@ -685,30 +705,16 @@ func (m *Module) GetConnection(name string) (*sql.DB, bool) {
 	return nil, false
 }
 
-// GetDefaultConnection returns the default database connection.
-// The default connection is determined by the "default" field in the
-// configuration. If no default is configured or the named connection
-// doesn't exist, this method will return any available connection.
-//
-// Returns nil if no connections are available.
+// GetDefaultConnection returns the exact configured default database.
+// A missing or unavailable default has no authority over another named
+// connection. Returns nil when the configured default is unavailable.
 func (m *Module) GetDefaultConnection() *sql.DB {
+	m.connMu.RLock()
+	defer m.connMu.RUnlock()
 	if m.config == nil || m.config.Default == "" {
 		return nil
 	}
-
-	m.connMu.RLock()
-	defer m.connMu.RUnlock()
-
-	if db, exists := m.connections[m.config.Default]; exists {
-		return db
-	}
-
-	// If default connection name doesn't exist, try to return any available connection
-	for _, db := range m.connections {
-		return db
-	}
-
-	return nil
+	return m.connections[m.config.Default]
 }
 
 // GetConnections returns a list of all available connection names.
@@ -723,37 +729,16 @@ func (m *Module) GetConnections() []string {
 	return connections
 }
 
-// GetDefaultService returns the default database service.
-// Similar to GetDefaultConnection, but returns a DatabaseService
-// interface that provides additional functionality beyond the raw sql.DB.
+// GetDefaultService returns the exact configured default service.
+// It does not fall back to a different named database. This is the
+// synchronous hot-path lookup for lazyDefaultService operations.
 func (m *Module) GetDefaultService() DatabaseService {
 	m.connMu.RLock()
-	svcCount := len(m.services)
-	m.connMu.RUnlock()
-	m.logger.Debug("Getting default database service", "config_default", m.config.Default, "available_services", svcCount)
+	defer m.connMu.RUnlock()
 	if m.config == nil || m.config.Default == "" {
-		m.logger.Debug("No default database service configured")
 		return nil
 	}
-
-	m.connMu.RLock()
-	defer m.connMu.RUnlock()
-
-	if service, exists := m.services[m.config.Default]; exists {
-		m.logger.Debug("Found default database service", "service_name", m.config.Default)
-		return service
-	}
-
-	m.logger.Debug("Default service not found, trying fallback", "requested", m.config.Default)
-
-	// If default connection name doesn't exist, try to return any available service
-	for name, service := range m.services {
-		m.logger.Debug("Using fallback database service", "service_name", name)
-		return service
-	}
-
-	m.logger.Debug("No database services available")
-	return nil
+	return m.services[m.config.Default]
 }
 
 // GetService returns a database service by name.

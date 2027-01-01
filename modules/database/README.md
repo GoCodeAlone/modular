@@ -105,6 +105,10 @@ database:
       connection_max_lifetime: 600  # seconds
 ```
 
+### Default connection selection
+
+`default` selects exactly one configured connection by name. The implicit value is `default`; when connections are configured, a nonempty default must match one of them. A missing default is rejected during initialization rather than silently selecting another database. If an application uses only named connections (for example, `main` and `readonly`), set `default: ""` explicitly, or select the intended named database. An empty connection inventory remains a disabled database module.
+
 ### AWS IAM Authentication
 
 The database module supports AWS IAM authentication for RDS databases. When enabled, the module will automatically obtain and refresh IAM authentication tokens from AWS, using them as database passwords.
