@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"net/url"
 	"strings"
 
 	"github.com/GoCodeAlone/go-db-credential-refresh/driver"
@@ -320,37 +321,39 @@ func extractDatabaseAndOptions(dsn string) (string, map[string]string, error) {
 	opts := make(map[string]string)
 
 	if strings.Contains(dsn, "://") {
-		// URL-style DSN (e.g., postgres://user:password@host:port/database?option=value)
-		// Parse URL to get path (database) and query params (options)
-		parts := strings.Split(dsn, "://")
-		if len(parts) != 2 {
+		parsed, err := url.Parse(dsn)
+		if err != nil || parsed.Scheme == "" || parsed.Opaque != "" || parsed.Fragment != "" {
 			return "", nil, ErrInvalidDSNFormat
 		}
-
-		remainder := parts[1]
-
-		// Find database name (after last / before ?)
-		dbStart := strings.LastIndex(remainder, "/")
-		if dbStart == -1 {
-			return "", opts, nil // No database specified
+		// Separate the path from the query before decoding. The credential
+		// formatter encodes both again, so decode URI escapes exactly once.
+		path := parsed.EscapedPath()
+		dbName, err := decodeCredentialRefreshURIComponent(path[strings.LastIndex(path, "/")+1:])
+		if err != nil {
+			return "", nil, ErrInvalidDSNFormat
 		}
-
-		dbPart := remainder[dbStart+1:]
-		dbName := dbPart
-
-		// Extract query parameters if present
-		if qIdx := strings.Index(dbPart, "?"); qIdx != -1 {
-			dbName = dbPart[:qIdx]
-			queryString := dbPart[qIdx+1:]
-
-			// Parse query parameters
-			for _, pair := range strings.Split(queryString, "&") {
-				if kv := strings.SplitN(pair, "=", 2); len(kv) == 2 {
-					opts[kv[0]] = kv[1]
-				}
+		for query := parsed.RawQuery; query != ""; {
+			pair, rest, _ := strings.Cut(query, "&")
+			query = rest
+			rawKey, rawValue, found := strings.Cut(pair, "=")
+			if !found || strings.Contains(rawValue, "=") {
+				return "", nil, ErrInvalidDSNFormat
 			}
+			key, keyErr := decodeCredentialRefreshURIComponent(rawKey)
+			value, valueErr := decodeCredentialRefreshURIComponent(rawValue)
+			if keyErr != nil || valueErr != nil || key == "" {
+				return "", nil, ErrInvalidDSNFormat
+			}
+			// The IAM credential owner separately selects the endpoint,
+			// database, user and credential. A query parameter (including
+			// one spelled with percent escapes) must not override them or
+			// introduce another file-backed connection identity.
+			switch strings.ToLower(key) {
+			case "host", "hostaddr", "port", "user", "password", "dbname", "database", "service", "servicefile", "passfile":
+				return "", nil, ErrInvalidDSNFormat
+			}
+			opts[key] = value
 		}
-
 		return dbName, opts, nil
 	}
 
@@ -373,6 +376,22 @@ func extractDatabaseAndOptions(dsn string) (string, map[string]string, error) {
 	}
 
 	return dbName, opts, nil
+}
+
+// decodeCredentialRefreshURIComponent follows the PostgreSQL URI query
+// encoding rules: raw edge spaces are ignored, interior spaces must be
+// escaped, NUL is forbidden, and a literal '+' stays a literal '+'.
+// Return a fixed error without including potentially confidential DSN text.
+func decodeCredentialRefreshURIComponent(raw string) (string, error) {
+	raw = strings.Trim(raw, " ")
+	if strings.Contains(raw, " ") {
+		return "", ErrInvalidDSNFormat
+	}
+	value, err := url.PathUnescape(raw)
+	if err != nil || strings.IndexByte(value, 0) >= 0 {
+		return "", ErrInvalidDSNFormat
+	}
+	return value, nil
 }
 
 // determineDriverAndPort determines the correct driver name for go-db-credential-refresh
