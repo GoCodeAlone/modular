@@ -489,3 +489,33 @@ func (m *Module) GetConnections() map[string]DatabaseService
 ## License
 
 [MIT License](../../LICENSE)
+
+## Optional query profiling
+
+Use the shared `github.com/GoCodeAlone/modular/dbobserve` package with a
+caller-owned `dbobserve.NewQueryObserver(operationSlots, eventLimit)` and
+`dbobserve.WithQueryObserver(ctx, observer, slot)` to profile existing database service
+calls. Slots are numeric, defined by trusted application code (maximum 64),
+not request identifiers or SQL. The event limit is 0–128; zero keeps aggregate
+statistics without retaining events. Snapshot returns copies of fixed-size
+per-slot/stage/outcome counters, latency buckets, total/max nanoseconds, and
+bounded individual events. Counters saturate. Started/completed count
+observations, not necessarily distinct queries. Events may be discarded and
+unfinished observations are not successful queries.
+
+`ExecContext` (including `ExecuteContext`) records the complete API invocation;
+`QueryContext` records only acquisition and opening rows, not iteration,
+Scan or Close. These timings include database/sql pool wait and internal
+driver behavior; they are not server-side SQL timings. Direct `DB()`,
+transaction/statement operations and `QueryRowContext` are not automatically
+observed. At their existing call sites, opt in with
+`finish := dbobserve.BeginQueryObservation(ctx, dbobserve.QueryComplete)` and, when nonnil,
+`finish(err)` after the actual Scan or row consumption/Close, including the
+actual failure. Do not double-wrap the same boundary. No new database
+connection or transaction is created by the observer.
+
+The recorder does not receive SQL, arguments, rows, DSNs, error strings,
+tenant IDs or credentials; it does no sink I/O. Callers choose whether and how
+to export snapshots, with restricted aggregate labels. Existing pool metrics
+and legacy query events are unchanged; this recorder is not a policy to make
+legacy raw SQL logging safe.
