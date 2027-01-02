@@ -8,8 +8,8 @@ github.com/GoCodeAlone/go-db-credential-refresh v1.4.0 h1:EuHRE4rLH0LmvwgN3KG98U
 github.com/GoCodeAlone/go-db-credential-refresh v1.4.0/go.mod h1:OxRLxW6cQsNa6xNArxhHf8e17XV/xRUXmbVc5kAaJns=
 github.com/GoCodeAlone/go-db-credential-refresh/store/awsrds v1.4.0 h1:pIn2fETMhUEEIXfMKw1c0jFpm+QbVGqyszCPvWY0AzM=
 github.com/GoCodeAlone/go-db-credential-refresh/store/awsrds v1.4.0/go.mod h1:Of59DlgwwDx1Bv8ThL+UYDXxNYQRMqLhdjaFSv/+teM=
-github.com/GoCodeAlone/modular v1.16.0 h1:NxyL6vd2CaLUhqGmV1q1O9WoaxVxJNaI2NmH7igBzNA=
-github.com/GoCodeAlone/modular v1.16.0/go.mod h1:vGnvpIQpJ010NNjZPH4o5COJVkAViMwkvv6TVD/fPBI=
+github.com/GoCodeAlone/modular v1.17.0 h1:mHiORZnCI4dPw/gMbdND3zchhqoDYLrjIEYBLC+HmLQ=
+github.com/GoCodeAlone/modular v1.17.0/go.mod h1:vGnvpIQpJ010NNjZPH4o5COJVkAViMwkvv6TVD/fPBI=
 github.com/aws/aws-sdk-go-v2 v1.39.0 h1:xm5WV/2L4emMRmMjHFykqiA4M/ra0DJVSWUkDyBjbg4=
 github.com/aws/aws-sdk-go-v2 v1.39.0/go.mod h1:sDioUELIUO9Znk23YVmIk86/9DOpkbyyVb1i/gUNFXY=
 github.com/aws/aws-sdk-go-v2/config v1.31.0 h1:9yH0xiY5fUnVNLRWO0AtayqwU1ndriZdN78LlhruJR4=
