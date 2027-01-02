@@ -83,9 +83,9 @@ func TestQueryObserverClosedOutcomesAndScope(t *testing.T) {
 		t.Fatal(err)
 	}
 	for _, tc := range []struct {
-		ctx context.Context
+		ctx   context.Context
 		stage QueryStage
-		err error
+		err   error
 	}{
 		{ctx, QueryExec, nil},
 		{ctx, QueryExec, errors.New("private-error-canary")},
@@ -156,5 +156,25 @@ func BenchmarkQueryObserverDisabled(b *testing.B) {
 		if BeginQueryObservation(ctx, QueryExec) != nil {
 			b.Fatal("unexpected observer")
 		}
+	}
+}
+
+func TestQueryObserverSignedDurationBounds(t *testing.T) {
+	o, err := NewQueryObserver(1, 3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const maximum = time.Duration(1<<63 - 1)
+	var sequence uint64
+	for _, elapsed := range []time.Duration{-1, maximum, maximum} {
+		sequence++
+		o.finish(QueryObservation{Sequence: sequence, Stage: QueryExec, Outcome: QueryOK, Duration: elapsed})
+	}
+	got := o.Snapshot()
+	stats := got.Stats[0][QueryExec][QueryOK]
+	if len(got.Events) != 3 || got.Events[0].Duration != 0 || got.Events[1].Duration != maximum || got.Events[2].Duration != maximum ||
+		stats.Count != 3 || stats.TotalNanoseconds != uint64(maximum)*2 || stats.MaxNanoseconds != uint64(maximum) ||
+		stats.Buckets[0] != 1 || stats.Buckets[7] != 2 {
+		t.Fatal("signed duration bounds corrupted retained event or latency totals")
 	}
 }

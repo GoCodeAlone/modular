@@ -36,35 +36,40 @@ const (
 
 const (
 	maxQueryOperations = 64
-	maxQueryEvents = 128
+	maxQueryEvents     = 128
+)
+
+var (
+	errQueryObserverBounds = errors.New("invalid query observer bounds")
+	errQueryObserverScope  = errors.New("invalid query observer scope")
 )
 
 // QueryStats contains invocation counts and bounded latency aggregates. Buckets
 // are exclusive: <=1ms, <=5ms, <=10ms, <=50ms, <=100ms, <=500ms, <=1s, >1s.
 // Counters and summed nanoseconds saturate rather than wrap.
 type QueryStats struct {
-	Count uint64
+	Count            uint64
 	TotalNanoseconds uint64
-	MaxNanoseconds uint64
-	Buckets [8]uint64
+	MaxNanoseconds   uint64
+	Buckets          [8]uint64
 }
 
 // QueryObservation has only an ordinal within its observer, a caller-defined
 // numeric operation slot, a closed stage/outcome, and elapsed time.
 type QueryObservation struct {
-	Sequence uint64
+	Sequence  uint64
 	Operation uint8
-	Stage QueryStage
-	Outcome QueryOutcome
-	Duration time.Duration
+	Stage     QueryStage
+	Outcome   QueryOutcome
+	Duration  time.Duration
 }
 
 // QuerySnapshot is a copy. A missing completion or a discarded event is not
 // success or proof of an exhaustive query census. Stats are not event-sampled.
 type QuerySnapshot struct {
 	Started, Completed, EventsDropped uint64
-	Stats [][queryStageCount][queryOutcomeCount]QueryStats
-	Events []QueryObservation
+	Stats                             [][queryStageCount][queryOutcomeCount]QueryStats
+	Events                            []QueryObservation
 }
 
 // QueryObserver is an opt-in, caller-owned bounded recorder. Do not copy it.
@@ -72,28 +77,28 @@ type QuerySnapshot struct {
 // or SQL text; a caller can use separate observers for locally scoped profiling.
 // No sink callbacks, database operations, I/O, or context retention occur here.
 type QueryObserver struct {
-	mu sync.Mutex
+	mu                          sync.Mutex
 	started, completed, dropped uint64
-	stats [][queryStageCount][queryOutcomeCount]QueryStats
-	events []QueryObservation
-	eventLimit int
+	stats                       [][queryStageCount][queryOutcomeCount]QueryStats
+	events                      []QueryObservation
+	eventLimit                  int
 }
 
 // NewQueryObserver allocates fixed-size statistics and optional event storage.
 func NewQueryObserver(operationSlots, eventLimit int) (*QueryObserver, error) {
 	if operationSlots < 1 || operationSlots > maxQueryOperations || eventLimit < 0 || eventLimit > maxQueryEvents {
-		return nil, errors.New("invalid query observer bounds")
+		return nil, errQueryObserverBounds
 	}
 	return &QueryObserver{
-		stats: make([][queryStageCount][queryOutcomeCount]QueryStats, operationSlots),
-		events: make([]QueryObservation, 0, eventLimit),
+		stats:      make([][queryStageCount][queryOutcomeCount]QueryStats, operationSlots),
+		events:     make([]QueryObservation, 0, eventLimit),
 		eventLimit: eventLimit,
 	}, nil
 }
 
 type queryObserverKey struct{}
 type queryObserverScope struct {
-	observer *QueryObserver
+	observer  *QueryObserver
 	operation uint8
 }
 
@@ -103,7 +108,7 @@ type queryObserverScope struct {
 // observation for this derived scope.
 func WithQueryObserver(ctx context.Context, observer *QueryObserver, operation uint8) (context.Context, error) {
 	if ctx == nil || (observer != nil && int(operation) >= len(observer.stats)) {
-		return nil, errors.New("invalid query observer scope")
+		return nil, errQueryObserverScope
 	}
 	return context.WithValue(ctx, queryObserverKey{}, queryObserverScope{observer, operation}), nil
 }
@@ -130,11 +135,7 @@ func BeginQueryObservation(ctx context.Context, stage QueryStage) func(error) {
 	var once sync.Once
 	return func(err error) {
 		once.Do(func() {
-			elapsed := time.Since(start)
-			if elapsed < 0 {
-				elapsed = 0
-			}
-			o.finish(QueryObservation{sequence, scope.operation, stage, classifyQueryOutcome(err), elapsed})
+			o.finish(QueryObservation{sequence, scope.operation, stage, classifyQueryOutcome(err), time.Since(start)})
 		})
 	}
 }
@@ -159,7 +160,14 @@ func (o *QueryObserver) finish(event QueryObservation) {
 	defer o.mu.Unlock()
 	o.completed = saturatingQueryAdd(o.completed, 1)
 	stats := &o.stats[event.Operation][event.Stage][event.Outcome]
-	nanos := uint64(event.Duration)
+	// Only convert a nonnegative signed duration. Clamp at the common
+	// recording boundary so the sample, totals and histogram agree.
+	var nanos uint64
+	if elapsed := event.Duration; elapsed >= 0 {
+		nanos = uint64(elapsed)
+	} else {
+		event.Duration = 0
+	}
 	stats.Count = saturatingQueryAdd(stats.Count, 1)
 	stats.TotalNanoseconds = saturatingQueryAdd(stats.TotalNanoseconds, nanos)
 	stats.MaxNanoseconds = max(stats.MaxNanoseconds, nanos)
@@ -182,7 +190,7 @@ func saturatingQueryAdd(a, b uint64) uint64 {
 	if ^uint64(0)-a < b {
 		return ^uint64(0)
 	}
-	return a+b
+	return a + b
 }
 
 // Snapshot copies statistics and retained events without sealing the observer.
@@ -193,8 +201,10 @@ func (o *QueryObserver) Snapshot() QuerySnapshot {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 	return QuerySnapshot{
-		Started: o.started, Completed: o.completed, EventsDropped: o.dropped,
-		Stats: append([][queryStageCount][queryOutcomeCount]QueryStats(nil), o.stats...),
-		Events: append([]QueryObservation(nil), o.events...),
+		Started:       o.started,
+		Completed:     o.completed,
+		EventsDropped: o.dropped,
+		Stats:         append([][queryStageCount][queryOutcomeCount]QueryStats(nil), o.stats...),
+		Events:        append([]QueryObservation(nil), o.events...),
 	}
 }
