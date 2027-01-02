@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/GoCodeAlone/modular"
+	"github.com/GoCodeAlone/modular/dbobserve"
 )
 
 // Define static errors
@@ -274,7 +275,11 @@ func (s *databaseServiceImpl) ExecContext(ctx context.Context, query string, arg
 	if s.db == nil {
 		return nil, ErrDatabaseNotConnected
 	}
+	finish := dbobserve.BeginQueryObservation(ctx, dbobserve.QueryExec)
 	result, err := s.db.ExecContext(ctx, query, args...)
+	if finish != nil {
+		finish(err)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("executing query: %w", err)
 	}
@@ -299,7 +304,11 @@ func (s *databaseServiceImpl) QueryContext(ctx context.Context, query string, ar
 	if s.db == nil {
 		return nil, ErrDatabaseNotConnected
 	}
+	finish := dbobserve.BeginQueryObservation(ctx, dbobserve.QueryOpen)
 	rows, err := s.db.QueryContext(ctx, query, args...)
+	if finish != nil {
+		finish(err)
+	}
 	if err != nil {
 		return nil, fmt.Errorf("querying database: %w", err)
 	}
