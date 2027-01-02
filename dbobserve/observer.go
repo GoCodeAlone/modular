@@ -172,7 +172,7 @@ func (o *QueryObserver) finish(event QueryObservation) {
 	stats.TotalNanoseconds = saturatingQueryAdd(stats.TotalNanoseconds, nanos)
 	stats.MaxNanoseconds = max(stats.MaxNanoseconds, nanos)
 	bucket := 7
-	for i, limit := range [...]time.Duration{time.Millisecond, 5*time.Millisecond, 10*time.Millisecond, 50*time.Millisecond, 100*time.Millisecond, 500*time.Millisecond, time.Second} {
+	for i, limit := range [...]time.Duration{time.Millisecond, 5 * time.Millisecond, 10 * time.Millisecond, 50 * time.Millisecond, 100 * time.Millisecond, 500 * time.Millisecond, time.Second} {
 		if event.Duration <= limit {
 			bucket = i
 			break
